@@ -1,4 +1,4 @@
-const CACHE_NAME = 'daegu-transit-live-v1';
+const CACHE_NAME = 'daegu-transit-live-v2';
 
 self.addEventListener('install', () => {
   self.skipWaiting();
@@ -9,6 +9,13 @@ self.addEventListener('activate', (event) => {
 });
 
 self.addEventListener('fetch', (event) => {
-  if (event.request.url.includes('/api/')) return;
-  event.respondWith(fetch(event.request).catch(() => caches.match(event.request)));
+  if (event.request.method !== 'GET') return;
+  const url = new URL(event.request.url);
+  if (url.origin !== self.location.origin || url.pathname.startsWith('/api/')) return;
+  event.respondWith(
+    fetch(event.request).catch(async () => {
+      const cached = await caches.match(event.request);
+      return cached || Response.error();
+    })
+  );
 });

@@ -4,18 +4,42 @@
  * - 차량은 '고정(핀)된 노선' 또는 '선택한 정류장 도착 차량'만 깔끔하게 표시
  */
 
-function loadScript(src, id) {
+function loadScript(src, id, { forceReload = false, timeoutMs = 8000 } = {}) {
   return new Promise((resolve, reject) => {
-    if (id && document.getElementById(id)) {
-      resolve();
-      return;
+    const existing = id ? document.getElementById(id) : null;
+    if (existing) {
+      if (!forceReload && existing.src === src) {
+        resolve();
+        return;
+      }
+      existing.remove();
     }
     const script = document.createElement('script');
     if (id) script.id = id;
     script.src = src;
     script.async = true;
-    script.onload = () => resolve();
-    script.onerror = () => reject(new Error(`스크립트 로드 실패: ${src}`));
+
+    let done = false;
+    const timer = setTimeout(() => {
+      if (done) return;
+      done = true;
+      script.remove();
+      reject(new Error(`스크립트 로드 시간 초과: ${src}`));
+    }, timeoutMs);
+
+    script.onload = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve();
+    };
+    script.onerror = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      script.remove();
+      reject(new Error(`스크립트 로드 실패 (키·도메인·카카오맵 활성화 확인): ${src}`));
+    };
     document.head.appendChild(script);
   });
 }
@@ -147,15 +171,45 @@ class KakaoMapAdapter {
 
   async init(kakaoJsKey, center, zoom) {
     const sdkUrl = `https://dapi.kakao.com/v2/maps/sdk.js?appkey=${encodeURIComponent(kakaoJsKey)}&autoload=false`;
-    await loadScript(sdkUrl, 'kakao-maps-sdk');
+    const prevScript = document.getElementById('kakao-maps-sdk');
+    const needReload = !prevScript || prevScript.src !== sdkUrl || !window.kakao?.maps;
+    if (needReload) {
+      try {
+        delete window.kakao;
+      } catch {
+        window.kakao = undefined;
+      }
+      await loadScript(sdkUrl, 'kakao-maps-sdk', { forceReload: true, timeoutMs: 8000 });
+    }
+
     await new Promise((resolve, reject) => {
-      if (!window.kakao?.maps) {
-        reject(new Error('카카오맵 SDK 로드 실패 (앱 키 또는 도메인 등록을 확인하세요)'));
+      if (!window.kakao?.maps?.load) {
+        reject(new Error('카카오맵 SDK 로드 실패 (JavaScript 키·Web 도메인·카카오맵 활성화 설정을 확인하세요)'));
         return;
       }
-      window.kakao.maps.load(() => resolve());
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        reject(new Error('카카오맵 SDK 초기화 시간 초과 (Web 도메인 등록 및 카카오맵 활성화 설정 확인 필요)'));
+      }, 8000);
+      try {
+        window.kakao.maps.load(() => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve();
+        });
+      } catch (err) {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          reject(err);
+        }
+      }
     });
 
+    this.container.innerHTML = '';
     const kakaoLevel = Math.max(1, Math.min(12, 18 - zoom));
     this.map = new window.kakao.maps.Map(this.container, {
       center: new window.kakao.maps.LatLng(center.lat, center.lng),
@@ -504,6 +558,8 @@ class LeafletMapAdapter {
     this.subwayMarkers.clear();
     this.busStopMarkers.clear();
     this.vehicleEntries.clear();
+    this.container.innerHTML = '';
+    this.container.classList.remove('map-dark-filter');
   }
 }
 

@@ -68,15 +68,21 @@
    - **에이전트**: 현재 대화가 프로젝트 밖이라 `create_github_repository` 도구 제약이 있음을 안내하고, 로컬 Git 커밋 준비 완료 후 새 프로젝트 대화에서 푸시하는 방법 안내.
 7. **사용자**: *"못 찾았다는데 이 대화 내용 기록이 필요한건가"* / *"ㅇㅇ"* / *"그리고 우리 했던 대화 기록도 옮길 수 잇게 해줘"*
    - **에이전트**: 대화 간 VM 파일시스템이 격리되어 있음을 설명하고, 연결된 Google Drive에 코드 전체 + 본 대화 인수인계 문서(`docs/CONVERSATION_HANDOFF.md`)를 담은 `gyeongsan-bus-map.zip`을 업로드하여 새 프로젝트 대화에서 바로 이어받을 수 있도록 구성.
-
+8. **사용자**: *"사이트 설정 눌렀는데 아무것도 안 떠 api key 넣엇는디"*
+   - **에이전트**: 4가지 버그 수정 완료 후 `gyeongsan-bus-map.zip` 재업로드:
+     - `public/styles.css`: Leaflet 레이어(`z-index: 200~1000`)가 `#settings-modal`(`z-index: 100`)과 오버레이를 가리던 버그 → `.map-wrap`/`.map-stage`에 `z-index: 1; isolation: isolate` 적용, 모달 `z-index: 2000`, 토스트 `2100`.
+     - `public/js/mapEngine.js`: 카카오맵 키 변경 시 기존 `#kakao-maps-sdk` 스크립트가 재로드되지 않던 버그 및 `kakao.maps.load()` 무한대기 방지(8초 타임아웃).
+     - `public/js/app.js` + `public/index.html`: `wireEvents()`를 `/api/config` fetch 이전으로 앞당겨 버튼 즉시 반응 보장, 설정 모달에 실시간 진단 박스(`#settings-diag`: 지도 엔진, 환경변수 감지 여부, 등록할 `origin` 도메인, 실패 원인) 추가.
+     - `public/sw.js`: 외부 도메인(`dapi.kakao.com`, `unpkg.com` 등) 요청을 Service Worker가 가로채지 않도록 수정 (`v2`).
 
 ---
 
 ## 5. 새 프로젝트 대화에서 바로 이어할 작업
 
-1. `create_github_repository`로 `gyeongsan-bus-map` (비공개, `private: true`) 생성 후 이 폴더의 코드를 `main` 브랜치에 푸시.
+1. 최신 `gyeongsan-bus-map.zip` 내용으로 `gyeongsan-bus-map` (비공개, `private: true`) `main` 브랜치를 생성/업데이트 푸시 (Vercel 자동 재배포).
 2. 사용자가 Vercel 배포 및 `KAKAO_JS_KEY` / `DATA_GO_KR_KEY` 연결 완료 후 피드백을 주면 아래 실데이터 고도화 이어서 진행:
    - `/api/buses/nearby-stops` 연동으로 경산~신매 실제 TAGO 전체 정류소 동적 로딩
    - `/api/buses/arrivals` 실데이터를 정류장 도착 시트에 우선 반영 (시뮬레이션 폴백 유지)
    - 검색창에서 TAGO 전체 경산/대구 노선을 실시간 검색해 바로 핀 고정하는 기능
    - 내 현재 위치(Geolocation) 이동 버튼 및 특정 버스 도착 알림
+

@@ -184,9 +184,11 @@
             <button id="close-settings-btn" class="icon-btn" type="button" aria-label="닫기">✕</button>
           </div>
           <p class="modal-desc">
-            Vercel/Render 환경변수(<code>KAKAO_JS_KEY</code>, <code>DATA_GO_KR_KEY</code>)에 등록하거나
+            Vercel/Render 환경변수(<code>KAKAO_JS_KEY</code>, <code>DATA_GO_KR_KEY</code>)에 등록(등록 후 Redeploy 필요)하거나
             아래에 직접 입력하면 <strong>실제 카카오맵 지도</strong>와 <strong>경산·대구 실시간 공공 API 버스</strong>로 즉시 전환됩니다.
           </p>
+
+          <div id="settings-diag" class="diag-box"></div>
 
           <form id="settings-form">
             <div class="field-group">
@@ -194,8 +196,10 @@
                 <span>카카오 디벨로퍼스 JavaScript 앱 키</span>
                 <a class="field-link" href="https://developers.kakao.com" target="_blank" rel="noreferrer">발급 ↗</a>
               </label>
-              <input id="input-kakao-key" class="field-input" type="text" placeholder="JavaScript 키 입력" autocomplete="off" />
-              <p class="field-help">플랫폼 &gt; Web 사이트 도메인에 현재 배포 URL을 등록해야 카카오맵이 정상 표시됩니다.</p>
+              <input id="input-kakao-key" class="field-input" type="text" placeholder="JavaScript 키 입력 (REST API 키 아님)" autocomplete="off" />
+              <p class="field-help">
+                ① <strong>JavaScript 키</strong> 입력 · ② <strong>제품 설정 &gt; 카카오맵 &gt; 활성화 ON</strong> · ③ <strong>플랫폼 &gt; Web 사이트 도메인</strong>에 현재 주소 등록 필수
+              </p>
             </div>
 
             <div class="field-group">

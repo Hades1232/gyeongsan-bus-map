@@ -35,6 +35,7 @@ const state = {
   pickerTab: 'bus',
   liveApiActive: false,
   liveApiSource: null,
+  lastFallbackReason: null,
 };
 
 const dom = {
@@ -88,6 +89,7 @@ const dom = {
   closeHudBtn: document.getElementById('close-hud-btn'),
 
   settingsModal: document.getElementById('settings-modal'),
+  settingsDiag: document.getElementById('settings-diag'),
   closeSettingsBtn: document.getElementById('close-settings-btn'),
   settingsForm: document.getElementById('settings-form'),
   inputKakaoKey: document.getElementById('input-kakao-key'),
@@ -166,34 +168,43 @@ async function initMap() {
     state.mapEngine = null;
   }
 
-  const { adapter, engine, fallbackReason } = await createMapEngine({
-    container: dom.mapStage,
-    kakaoJsKey: getEffectiveKakaoKey(),
-    center: { lat: 35.8335, lng: 128.7390 },
-    zoom: 14,
-    callbacks: {
-      onVehicleClick: (vid) => selectVehicle(vid, true),
-      onMapClick: () => {
-        dom.searchDropdown.classList.add('hidden');
-        if (state.selectedVehicleId && !state.followVehicle) closeVehicleHud();
+  try {
+    const { adapter, engine, fallbackReason } = await createMapEngine({
+      container: dom.mapStage,
+      kakaoJsKey: getEffectiveKakaoKey(),
+      center: { lat: 35.8335, lng: 128.7390 },
+      zoom: 14,
+      callbacks: {
+        onVehicleClick: (vid) => selectVehicle(vid, true),
+        onMapClick: () => {
+          dom.searchDropdown.classList.add('hidden');
+          if (state.selectedVehicleId && !state.followVehicle) closeVehicleHud();
+        },
+        onUserDrag: () => {
+          if (state.followVehicle) {
+            state.followVehicle = false;
+            renderVehicleHud();
+          }
+        },
       },
-      onUserDrag: () => {
-        if (state.followVehicle) {
-          state.followVehicle = false;
-          renderVehicleHud();
-        }
-      },
-    },
-  });
+    });
 
-  state.mapEngine = adapter;
-  state.mapEngineType = engine;
-  state.mapEngine.setMapType(state.mapStyle);
-  updateStatusPill();
-  syncStaticMapLayers();
+    state.mapEngine = adapter;
+    state.mapEngineType = engine;
+    state.lastFallbackReason = fallbackReason || null;
+    state.mapEngine.setMapType(state.mapStyle);
+    updateStatusPill();
+    syncStaticMapLayers();
 
-  if (fallbackReason) {
-    showToast('카카오맵 키 또는 Web 도메인 설정을 확인해 주세요. 데모 지도로 표시합니다.');
+    if (fallbackReason) {
+      showToast('카카오맵 로드 실패(키·도메인·활성화 확인). 데모 지도로 표시합니다.');
+    }
+  } catch (err) {
+    state.mapEngine = null;
+    state.mapEngineType = 'none';
+    state.lastFallbackReason = err?.message || '지도 엔진 로드 실패';
+    updateStatusPill();
+    showToast('지도 로드에 실패했습니다. 상단 설정에서 상태를 확인해 주세요.');
   }
 }
 
@@ -718,10 +729,50 @@ function wireEvents() {
     dom.toggleSpeedBtn.classList.toggle('is-active', state.showSpeed);
   });
 
+  function escapeHtml(str) {
+    return String(str || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;');
+  }
+
+  function renderSettingsDiag() {
+    if (!dom.settingsDiag) return;
+    const isKakao = state.mapEngineType === 'kakao';
+    const envKakao = Boolean(state.serverConfig?.hasKakaoKey);
+    const localKakao = Boolean((localStorage.getItem(STORAGE_KEYS.kakaoKey) || '').trim());
+    const envData = Boolean(state.serverConfig?.hasDataKey);
+    const localData = Boolean((localStorage.getItem(STORAGE_KEYS.dataKey) || '').trim());
+    const origin = window.location.origin;
+
+    const kakaoStatus = isKakao
+      ? '<span class="diag-badge is-ok">● 카카오맵 정상 연결</span>'
+      : envKakao || localKakao
+        ? '<span class="diag-badge is-warn">● 카카오맵 로드 실패 (데모 지도 폴백)</span>'
+        : '<span class="diag-badge is-warn">● 카카오맵 키 미설정 (데모 지도)</span>';
+
+    const dataStatus =
+      envData || localData
+        ? `<span class="diag-badge is-ok">● 키 감지됨 (${localData ? '브라우저 저장' : '서버 환경변수'})</span>`
+        : '<span class="diag-badge is-warn">● 공공 API 키 미설정 (시뮬레이션)</span>';
+
+    const errBlock = state.lastFallbackReason
+      ? `<div class="diag-err"><strong>원인:</strong> ${escapeHtml(state.lastFallbackReason)}</div>`
+      : '';
+
+    dom.settingsDiag.innerHTML = `
+      <div class="diag-row"><span>지도 엔진</span>${kakaoStatus}</div>
+      <div class="diag-row"><span>공공데이터 API</span>${dataStatus}</div>
+      <div class="diag-row" style="margin-top:4px"><span>등록할 Web 도메인</span><code>${escapeHtml(origin)}</code></div>
+      ${errBlock}
+    `;
+  }
+
   // Settings Modal
   dom.apiStatusBtn.addEventListener('click', () => {
     dom.inputKakaoKey.value = localStorage.getItem(STORAGE_KEYS.kakaoKey) || '';
     dom.inputDataKey.value = localStorage.getItem(STORAGE_KEYS.dataKey) || '';
+    renderSettingsDiag();
     dom.settingsModal.classList.remove('hidden');
   });
   dom.closeSettingsBtn.addEventListener('click', () => dom.settingsModal.classList.add('hidden'));
@@ -741,7 +792,9 @@ function wireEvents() {
     state.liveApiActive = false;
     await initMap();
     scheduleLivePolling();
-    showToast('설정이 적용되었습니다.');
+    if (!state.lastFallbackReason) {
+      showToast('설정이 적용되었습니다.');
+    }
   });
   dom.resetKeysBtn.addEventListener('click', async () => {
     localStorage.removeItem(STORAGE_KEYS.kakaoKey);
@@ -782,15 +835,20 @@ function loop(now) {
 }
 
 async function boot() {
+  wireEvents();
+  renderPinnedStrip();
+
   try {
     const res = await fetch('/api/config');
-    state.serverConfig = await res.json();
+    if (res.ok) {
+      state.serverConfig = await res.json();
+    } else {
+      state.serverConfig = { hasKakaoKey: false, hasDataKey: false };
+    }
   } catch {
     state.serverConfig = { hasKakaoKey: false, hasDataKey: false };
   }
 
-  wireEvents();
-  renderPinnedStrip();
   await initMap();
   scheduleLivePolling();
 
