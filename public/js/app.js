@@ -14,7 +14,7 @@ const STORAGE_KEYS = {
   dynamicRoutes: 'gs_transit_dynamic_routes_v1',
   kakaoKey: 'dg_transit_kakao_js_key',
   dataKey: 'dg_transit_data_go_kr_key',
-  metroGeo: 'gs_metro_geo_cache_v1',
+  metroGeo: 'gs_metro_geo_cache_v2',
 };
 
 // 핵심 버스 구현 구역: 경산 전역 ~ 대구 신매·사월·고산(시지)
@@ -380,8 +380,12 @@ function applyMetroGeometryPayload(data) {
       line.stops = geo.stops;
     }
 
-    // 메인 연속 선로를 TransitEngine에 주입해 열차가 실제 곡선 선로를 따라 주행하게 함
-    const primaryTrack = geo.trackPaths[0];
+    // 메인 연속 선로(masterTrack)를 TransitEngine에 주입해 전 구간 역이 누락 없이 양방향 운행되게 함
+    const primaryTrack =
+      Array.isArray(geo.masterTrack) && geo.masterTrack.length >= 2
+        ? geo.masterTrack
+        : geo.trackPaths[0];
+    line.masterTrack = primaryTrack;
     state.transit.updateRouteGeometry(line.id, {
       stops: line.stops,
       trackPoints: primaryTrack,
@@ -1339,7 +1343,7 @@ function renderStopSheet() {
   dom.stopSub.textContent =
     s.kind === 'bus'
       ? `${s.nodeNo ? `정류소 ${s.nodeNo} · ` : ''}도착 예정 ${arrivals.length}대 위치가 지도에 표시 중`
-      : `접근 중인 열차 ${arrivals.length}대 위치가 지도에 표시 중`;
+      : `양방향 접근 열차 ${arrivals.length}대 · 시각표 기반`;
 
   if (arrivals.length === 0) {
     dom.stopArrivalList.innerHTML = `<div style="padding:22px;text-align:center;color:#64748b;font-size:12.5px">현재 접근 중인 차량이 없습니다.</div>`;
@@ -1352,6 +1356,13 @@ function renderStopSheet() {
       const pinned = state.pinnedRouteIds.has(a.routeId);
       const speedLabel =
         a.speedKmh !== null && Number.isFinite(a.speedKmh) ? `${a.speedKmh}km/h` : '실시간 운행';
+      const stopPosLabel = a.isTerminusDeparture
+        ? '당역 출발 대기'
+        : a.stopsAway === 0
+          ? '당역 진입·정차'
+          : a.stopsAway <= 1
+            ? '전 정류장 출발'
+            : `${a.stopsAway}정거장 전`;
       return `
         <div class="arr-row">
           <button class="arr-main" type="button" data-locate-veh="${a.vehicleId}">
@@ -1363,7 +1374,7 @@ function renderStopSheet() {
               </div>
               <div class="arr-line2">
                 <span>${speedLabel}${a.lowFloor ? ' · 저상' : ''}</span>
-                <span>${a.stopsAway <= 1 ? '전 정류장 출발' : `${a.stopsAway}정거장 전`}</span>
+                <span>${stopPosLabel}</span>
               </div>
             </div>
           </button>
@@ -1425,7 +1436,11 @@ function renderVehicleHud() {
   dom.hudNextStop.textContent = v.nextStopName || '-';
   dom.hudEta.textContent = formatEta(v.etaSec);
 
-  const tags = [v.signalType, v.mode === 'bus' ? (v.lowFloor ? '저상버스' : '일반버스') : '도시철도'];
+  const tags = [
+    v.signalType,
+    ...(v.mode === 'bus' && v.speedEstimated ? ['추정 속도'] : []),
+    v.mode === 'bus' ? (v.lowFloor ? '저상버스' : '일반버스') : '도시철도',
+  ];
   dom.hudTags.innerHTML = tags
     .map((t, i) => `<span class="hud-tag ${i === 0 ? 'is-gnss' : ''}">${escapeHtml(t)}</span>`)
     .join('');
@@ -1756,6 +1771,7 @@ function wireEvents() {
 
       const vehs = state.transit.getVehiclesByRoute(rid);
       if (r?.roadPaths?.[0]?.length) state.mapEngine?.fitPoints(r.roadPaths[0]);
+      else if (r?.masterTrack?.length) state.mapEngine?.fitPoints(r.masterTrack);
       else if (r?.trackPaths?.[0]?.length) state.mapEngine?.fitPoints(r.trackPaths[0]);
       else if (r?.stops?.length) state.mapEngine?.fitPoints(r.stops);
       else if (vehs.length) state.mapEngine?.fitPoints(vehs);
@@ -1803,6 +1819,7 @@ function wireEvents() {
         }
         const vehs = state.transit.getVehiclesByRoute(rid);
         if (r.roadPaths?.[0]?.length) state.mapEngine?.fitPoints(r.roadPaths[0]);
+        else if (r.masterTrack?.length) state.mapEngine?.fitPoints(r.masterTrack);
         else if (r.trackPaths?.[0]?.length) state.mapEngine?.fitPoints(r.trackPaths[0]);
         else if (r.stops?.length) state.mapEngine?.fitPoints(r.stops);
         else if (vehs.length) state.mapEngine?.fitPoints(vehs);

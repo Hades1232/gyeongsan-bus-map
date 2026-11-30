@@ -56,7 +56,7 @@ export const SUBWAY_LINES = [
   {
     id: 'subway-1', mode: 'subway', routeNo: '1호선', name: '대구 1호선',
     summary: '설화명곡 ↔ 반월당 ↔ 동대구 ↔ 안심 ↔ 하양',
-    color: '#D93F5C', headwayMin: 5, cruiseKmh: 62, count: 8,
+    color: '#D93F5C', headwayMin: 5, cruiseKmh: 62, count: 24,
     stops: [
       { id: 's115', name: '설화명곡', lat: 35.7987, lng: 128.4893 },
       { id: 's117', name: '대곡', lat: 35.8091, lng: 128.5125 },
@@ -82,7 +82,7 @@ export const SUBWAY_LINES = [
   {
     id: 'subway-2', mode: 'subway', routeNo: '2호선', name: '대구 2호선',
     summary: '문양 ↔ 반월당 ↔ 범어 ↔ 신매 ↔ 사월 ↔ 정평 ↔ 임당 ↔ 영남대',
-    color: '#00AA80', headwayMin: 5, cruiseKmh: 65, count: 8,
+    color: '#00AA80', headwayMin: 5, cruiseKmh: 65, count: 20,
     stops: [
       { id: 's216', name: '문양', lat: 35.8642, lng: 128.4369 },
       { id: 's217', name: '다사', lat: 35.8658, lng: 128.4631 },
@@ -106,7 +106,7 @@ export const SUBWAY_LINES = [
   {
     id: 'subway-3', mode: 'subway', routeNo: '3호선', name: '대구 3호선',
     summary: '칠곡경대병원 ↔ 서문시장 ↔ 명덕 ↔ 수성못 ↔ 용지',
-    color: '#D99600', headwayMin: 6, cruiseKmh: 52, count: 6,
+    color: '#D99600', headwayMin: 6, cruiseKmh: 52, count: 16,
     stops: [
       { id: 's312', name: '칠곡경대병원', lat: 35.9589, lng: 128.5598 },
       { id: 's314', name: '팔거', lat: 35.9412, lng: 128.5620 },
@@ -123,7 +123,7 @@ export const SUBWAY_LINES = [
   {
     id: 'subway-dg', mode: 'subway', routeNo: '대경선', name: '대경선 광역철도',
     summary: '왜관 ↔ 서대구 ↔ 대구역 ↔ 동대구역 ↔ 경산역',
-    color: '#0066B3', headwayMin: 20, cruiseKmh: 92, count: 4,
+    color: '#0066B3', headwayMin: 18, cruiseKmh: 88, count: 10,
     stops: [
       { id: 'sdg1', name: '왜관', lat: 35.9923, lng: 128.3991 },
       { id: 'sdg2', name: '서대구', lat: 35.8808, lng: 128.5392 },
