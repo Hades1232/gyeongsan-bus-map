@@ -1,6 +1,7 @@
 /**
  * 듀얼 지도 엔진 (Kakao Maps JS SDK 우선 / 키 미설정 시 Leaflet 데모 지도 자동 전환)
- * - 경산~신매 버스 정류장 마커(B) + 대구 전역 지하철역 마커 상시 표시
+ * - 경산~신매 실제 TAGO 버스 정류장 마커(B) + 대구 전역 OSM 정밀 지하철역 마커
+ * - 지오메트리: 실제 OSM 곡선 선로 & OSRM 도로 스냅 폴리라인만 그려 도로/건물 관통 방지
  * - 차량은 '고정(핀)된 노선' 또는 '선택한 정류장 도착 차량'만 깔끔하게 표시
  */
 
@@ -38,7 +39,7 @@ function loadScript(src, id, { forceReload = false, timeoutMs = 8000 } = {}) {
       done = true;
       clearTimeout(timer);
       script.remove();
-      reject(new Error(`스크립트 로드 실패 (키·도메인·카카오맵 활성화 확인): ${src}`));
+      reject(new Error(`스크립트 로드 실패 (키·JavaScript SDK 도메인·카카오맵 활성화 확인): ${src}`));
     };
     document.head.appendChild(script);
   });
@@ -126,17 +127,19 @@ function updateVehicleDom(entry, vehicle, selectedId, showSpeed, isPinned) {
   }
 }
 
-function createBusStopElement(stop, isSelected, onClick) {
+function createBusStopElement(stop, isSelected, isCompact, onClick) {
   const el = document.createElement('button');
   el.type = 'button';
-  el.className = `bus-stop-pin ${isSelected ? 'is-selected' : ''}`;
+  el.className = `bus-stop-pin ${isSelected ? 'is-selected' : ''} ${isCompact && !isSelected ? 'is-compact' : ''}`;
+  el._stopRef = stop;
+  el.title = stop.nodeNo ? `${stop.name} (${stop.nodeNo})` : stop.name;
   el.innerHTML = `
     <span class="bus-stop-icon">B</span>
     <span class="bus-stop-label">${stop.name}</span>
   `;
   el.addEventListener('click', (e) => {
     e.stopPropagation();
-    onClick(stop);
+    onClick(el._stopRef);
   });
   return el;
 }
@@ -146,15 +149,34 @@ function createSubwayStationElement(station, isSelected, onClick) {
   el.type = 'button';
   el.className = `subway-pin ${isSelected ? 'is-selected' : ''}`;
   el.style.setProperty('--line-color', station.color);
+  el._stationRef = station;
   el.innerHTML = `
     <span class="subway-dot"></span>
     <span class="subway-label">${station.name}</span>
   `;
   el.addEventListener('click', (e) => {
     e.stopPropagation();
-    onClick(station);
+    onClick(el._stationRef);
   });
   return el;
+}
+
+function getBusDrawablePaths(route, isKakao) {
+  if (Array.isArray(route.roadPaths) && route.roadPaths.length > 0) {
+    return { paths: route.roadPaths, isAccurate: true };
+  }
+  // TAGO 실제 전체 정류소(20개 이상)는 밀도가 높아 도로 형태를 꽤 따름
+  if (route.isRealTagoStops && Array.isArray(route.stops) && route.stops.length >= 16) {
+    return { paths: [route.stops], isAccurate: true };
+  }
+  // 카카오맵에서는 부정확한 6~15개 직선 폴리라인을 도로/건물 위로 긋지 않음
+  if (isKakao) {
+    return { paths: [], isAccurate: false };
+  }
+  return {
+    paths: Array.isArray(route.stops) && route.stops.length >= 2 ? [route.stops] : [],
+    isAccurate: false,
+  };
 }
 
 class KakaoMapAdapter {
@@ -184,14 +206,14 @@ class KakaoMapAdapter {
 
     await new Promise((resolve, reject) => {
       if (!window.kakao?.maps?.load) {
-        reject(new Error('카카오맵 SDK 로드 실패 (JavaScript 키·Web 도메인·카카오맵 활성화 설정을 확인하세요)'));
+        reject(new Error('카카오맵 SDK 로드 실패 (JavaScript 키·JavaScript SDK 도메인·카카오맵 활성화 설정 확인)'));
         return;
       }
       let settled = false;
       const timer = setTimeout(() => {
         if (settled) return;
         settled = true;
-        reject(new Error('카카오맵 SDK 초기화 시간 초과 (Web 도메인 등록 및 카카오맵 활성화 설정 확인 필요)'));
+        reject(new Error('카카오맵 SDK 초기화 시간 초과 (JavaScript SDK 도메인 및 카카오맵 활성화 설정 확인 필요)'));
       }, 8000);
       try {
         window.kakao.maps.load(() => {
@@ -218,6 +240,29 @@ class KakaoMapAdapter {
 
     window.kakao.maps.event.addListener(this.map, 'click', () => this.callbacks.onMapClick?.());
     window.kakao.maps.event.addListener(this.map, 'dragstart', () => this.callbacks.onUserDrag?.());
+    window.kakao.maps.event.addListener(this.map, 'idle', () => {
+      this.callbacks.onViewportChange?.(this.getViewport());
+    });
+  }
+
+  getViewport() {
+    if (!this.map) return null;
+    const c = this.map.getCenter();
+    const b = this.map.getBounds();
+    const sw = b.getSouthWest();
+    const ne = b.getNorthEast();
+    const level = this.map.getLevel();
+    return {
+      center: { lat: c.getLat(), lng: c.getLng() },
+      zoom: 18 - level,
+      level,
+      bounds: {
+        swLat: sw.getLat(),
+        swLng: sw.getLng(),
+        neLat: ne.getLat(),
+        neLng: ne.getLng(),
+      },
+    };
   }
 
   setMapType(type) {
@@ -261,79 +306,143 @@ class KakaoMapAdapter {
     this.polylines.forEach((p) => p.setMap(null));
     this.polylines = [];
 
+    // 1) 지하철: 카카오맵에서는 실제 OSM 곡선 선로가 로드된 호선만 그려 도로/건물 관통 방지
     for (const line of subwayLines) {
+      if (!line.hasRealGeometry || !Array.isArray(line.trackPaths) || line.trackPaths.length === 0) {
+        continue;
+      }
       const hi = pinnedIds.has(line.id) || focusedId === line.id;
-      const poly = new window.kakao.maps.Polyline({
-        path: line.stops.map((s) => new window.kakao.maps.LatLng(s.lat, s.lng)),
-        strokeWeight: hi ? 5 : 3,
-        strokeColor: line.color,
-        strokeOpacity: hi ? 0.92 : 0.42,
-      });
-      poly.setMap(this.map);
-      this.polylines.push(poly);
+      for (const seg of line.trackPaths) {
+        if (!seg || seg.length < 2) continue;
+        const path = seg.map((pt) => new window.kakao.maps.LatLng(pt.lat, pt.lng));
+        if (hi) {
+          const halo = new window.kakao.maps.Polyline({
+            path,
+            strokeWeight: 8,
+            strokeColor: '#FFFFFF',
+            strokeOpacity: 0.78,
+          });
+          halo.setMap(this.map);
+          this.polylines.push(halo);
+        }
+        const poly = new window.kakao.maps.Polyline({
+          path,
+          strokeWeight: hi ? 4.8 : 2.6,
+          strokeColor: line.color,
+          strokeOpacity: hi ? 0.92 : 0.4,
+        });
+        poly.setMap(this.map);
+        this.polylines.push(poly);
+      }
     }
 
+    // 2) 버스 노선: OSRM 도로 스냅 또는 TAGO 전체 정류소 경로만 실제 도로에 맞춰 표시
     for (const route of busRoutes) {
       const isPinned = pinnedIds.has(route.id);
       const isFocused = focusedId === route.id;
       const isStopRoute = activeStopRouteIds.has(route.id);
       if (!isPinned && !isFocused && !isStopRoute) continue;
 
-      const poly = new window.kakao.maps.Polyline({
-        path: route.stops.map((s) => new window.kakao.maps.LatLng(s.lat, s.lng)),
-        strokeWeight: isFocused ? 5.5 : isPinned ? 4 : 2.8,
-        strokeColor: route.color,
-        strokeOpacity: isFocused ? 0.95 : isPinned ? 0.72 : 0.45,
-        strokeStyle: isFocused || isPinned ? 'solid' : 'shortdash',
-      });
-      poly.setMap(this.map);
-      this.polylines.push(poly);
+      const { paths } = getBusDrawablePaths(route, true);
+      for (const seg of paths) {
+        if (!seg || seg.length < 2) continue;
+        const path = seg.map((pt) => new window.kakao.maps.LatLng(pt.lat, pt.lng));
+        if (isFocused) {
+          const halo = new window.kakao.maps.Polyline({
+            path,
+            strokeWeight: 8.5,
+            strokeColor: '#FFFFFF',
+            strokeOpacity: 0.85,
+          });
+          halo.setMap(this.map);
+          this.polylines.push(halo);
+        }
+        const poly = new window.kakao.maps.Polyline({
+          path,
+          strokeWeight: isFocused ? 5 : isPinned ? 3.8 : 2.8,
+          strokeColor: route.color || '#0D9488',
+          strokeOpacity: isFocused ? 0.95 : isPinned ? 0.78 : 0.48,
+          strokeStyle: isFocused || isPinned ? 'solid' : 'shortdash',
+        });
+        poly.setMap(this.map);
+        this.polylines.push(poly);
+      }
     }
   }
 
-  renderStaticMarkers({ busStops, subwayStations, showBusStops, selectedStop, onSelectStop }) {
-    // Subway stations (always visible across Daegu & Gyeongsan)
+  renderStaticMarkers({ busStops, subwayStations, showBusStops, compactStops = false, selectedStop, onSelectStop }) {
+    // 1) 지하철역 마커 동기화 (실제 OSM 좌표 수신 시 위치 즉시 업데이트)
+    const activeSubwayKeys = new Set();
     for (const st of subwayStations) {
+      const key = st.name;
+      activeSubwayKeys.add(key);
       const isSel = selectedStop?.kind === 'subway' && selectedStop.name === st.name;
-      const existing = this.subwayOverlays.get(st.name);
+      const existing = this.subwayOverlays.get(key);
       if (existing) {
+        existing.el._stationRef = st;
         existing.el.classList.toggle('is-selected', isSel);
+        if (existing.lat !== st.lat || existing.lng !== st.lng) {
+          existing.overlay.setPosition(new window.kakao.maps.LatLng(st.lat, st.lng));
+          existing.lat = st.lat;
+          existing.lng = st.lng;
+        }
+        existing.overlay.setZIndex(isSel ? 12 : 4);
       } else {
         const el = createSubwayStationElement(st, isSel, onSelectStop);
         const overlay = new window.kakao.maps.CustomOverlay({
           position: new window.kakao.maps.LatLng(st.lat, st.lng),
           content: el,
-          xAnchor: 0.5,
-          yAnchor: 0.5,
-          zIndex: 4,
+          xAnchor: 0,
+          yAnchor: 0,
+          zIndex: isSel ? 12 : 4,
         });
         overlay.setMap(this.map);
-        this.subwayOverlays.set(st.name, { overlay, el });
+        this.subwayOverlays.set(key, { overlay, el, lat: st.lat, lng: st.lng });
+      }
+    }
+    for (const [key, entry] of this.subwayOverlays.entries()) {
+      if (!activeSubwayKeys.has(key)) {
+        entry.overlay.setMap(null);
+        this.subwayOverlays.delete(key);
       }
     }
 
-    // Gyeongsan~Sinmae bus stops
-    for (const bs of busStops) {
-      const isSel = selectedStop?.kind === 'bus' && selectedStop.id === bs.id;
-      const existing = this.busStopOverlays.get(bs.id);
-      if (!showBusStops) {
-        if (existing) existing.overlay.setMap(null);
-        continue;
+    // 2) 경산~신매 버스 정류장 마커 동기화 (실제 TAGO 정류소로 교체 시 기존 마커 깔끔히 정리)
+    const activeBusKeys = new Set();
+    if (showBusStops) {
+      for (const bs of busStops) {
+        activeBusKeys.add(bs.id);
+        const isSel = selectedStop?.kind === 'bus' && selectedStop.id === bs.id;
+        const existing = this.busStopOverlays.get(bs.id);
+        if (existing) {
+          existing.el._stopRef = bs;
+          existing.el.classList.toggle('is-selected', isSel);
+          existing.el.classList.toggle('is-compact', compactStops && !isSel);
+          if (existing.lat !== bs.lat || existing.lng !== bs.lng) {
+            existing.overlay.setPosition(new window.kakao.maps.LatLng(bs.lat, bs.lng));
+            existing.lat = bs.lat;
+            existing.lng = bs.lng;
+          }
+          existing.overlay.setMap(this.map);
+          existing.overlay.setZIndex(isSel ? 14 : 5);
+        } else {
+          const el = createBusStopElement(bs, isSel, compactStops, onSelectStop);
+          const overlay = new window.kakao.maps.CustomOverlay({
+            position: new window.kakao.maps.LatLng(bs.lat, bs.lng),
+            content: el,
+            xAnchor: 0,
+            yAnchor: 0,
+            zIndex: isSel ? 14 : 5,
+          });
+          overlay.setMap(this.map);
+          this.busStopOverlays.set(bs.id, { overlay, el, lat: bs.lat, lng: bs.lng });
+        }
       }
-      if (existing) {
-        existing.overlay.setMap(this.map);
-        existing.el.classList.toggle('is-selected', isSel);
-      } else {
-        const el = createBusStopElement(bs, isSel, onSelectStop);
-        const overlay = new window.kakao.maps.CustomOverlay({
-          position: new window.kakao.maps.LatLng(bs.lat, bs.lng),
-          content: el,
-          xAnchor: 0.5,
-          yAnchor: 0.5,
-          zIndex: 5,
-        });
-        overlay.setMap(this.map);
-        this.busStopOverlays.set(bs.id, { overlay, el });
+    }
+    for (const [id, entry] of this.busStopOverlays.entries()) {
+      if (!activeBusKeys.has(id)) {
+        entry.overlay.setMap(null);
+        this.busStopOverlays.delete(id);
       }
     }
   }
@@ -350,8 +459,8 @@ class KakaoMapAdapter {
         const overlay = new window.kakao.maps.CustomOverlay({
           position: pos,
           content: dom.root,
-          xAnchor: 0.5,
-          yAnchor: 0.5,
+          xAnchor: 0,
+          yAnchor: 0,
           zIndex: 15,
         });
         overlay.setMap(this.map);
@@ -410,6 +519,27 @@ class LeafletMapAdapter {
 
     this.map.on('click', () => this.callbacks.onMapClick?.());
     this.map.on('dragstart', () => this.callbacks.onUserDrag?.());
+    this.map.on('moveend', () => {
+      this.callbacks.onViewportChange?.(this.getViewport());
+    });
+  }
+
+  getViewport() {
+    if (!this.map) return null;
+    const c = this.map.getCenter();
+    const b = this.map.getBounds();
+    const zoom = this.map.getZoom();
+    return {
+      center: { lat: c.lat, lng: c.lng },
+      zoom,
+      level: Math.max(1, 18 - zoom),
+      bounds: {
+        swLat: b.getSouth(),
+        swLng: b.getWest(),
+        neLat: b.getNorth(),
+        neLng: b.getEast(),
+      },
+    };
   }
 
   setMapType(type) {
@@ -459,10 +589,17 @@ class LeafletMapAdapter {
 
     for (const line of subwayLines) {
       const hi = pinnedIds.has(line.id) || focusedId === line.id;
-      window.L.polyline(
-        line.stops.map((s) => [s.lat, s.lng]),
-        { color: line.color, weight: hi ? 4.8 : 2.8, opacity: hi ? 0.92 : 0.45 }
-      ).addTo(this.routeLayerGroup);
+      const segs =
+        line.hasRealGeometry && Array.isArray(line.trackPaths) && line.trackPaths.length > 0
+          ? line.trackPaths
+          : [line.stops];
+      for (const seg of segs) {
+        if (!seg || seg.length < 2) continue;
+        window.L.polyline(
+          seg.map((s) => [s.lat, s.lng]),
+          { color: line.color, weight: hi ? 4.8 : 2.8, opacity: hi ? 0.92 : 0.45 }
+        ).addTo(this.routeLayerGroup);
+      }
     }
 
     for (const route of busRoutes) {
@@ -471,25 +608,37 @@ class LeafletMapAdapter {
       const isStopRoute = activeStopRouteIds.has(route.id);
       if (!isPinned && !isFocused && !isStopRoute) continue;
 
-      const coords = route.stops.map((s) => [s.lat, s.lng]);
-      if (isFocused) {
-        window.L.polyline(coords, { color: '#FFFFFF', weight: 9, opacity: 0.85 }).addTo(this.routeLayerGroup);
+      const { paths } = getBusDrawablePaths(route, false);
+      for (const seg of paths) {
+        if (!seg || seg.length < 2) continue;
+        const coords = seg.map((s) => [s.lat, s.lng]);
+        if (isFocused) {
+          window.L.polyline(coords, { color: '#FFFFFF', weight: 9, opacity: 0.85 }).addTo(this.routeLayerGroup);
+        }
+        window.L.polyline(coords, {
+          color: route.color || '#0D9488',
+          weight: isFocused ? 5 : isPinned ? 3.8 : 2.6,
+          opacity: isFocused ? 0.95 : isPinned ? 0.78 : 0.48,
+          dashArray: isFocused || isPinned ? null : '5 6',
+        }).addTo(this.routeLayerGroup);
       }
-      window.L.polyline(coords, {
-        color: route.color,
-        weight: isFocused ? 5 : isPinned ? 3.8 : 2.6,
-        opacity: isFocused ? 0.95 : isPinned ? 0.75 : 0.48,
-        dashArray: isFocused || isPinned ? null : '5 6',
-      }).addTo(this.routeLayerGroup);
     }
   }
 
-  renderStaticMarkers({ busStops, subwayStations, showBusStops, selectedStop, onSelectStop }) {
+  renderStaticMarkers({ busStops, subwayStations, showBusStops, compactStops = false, selectedStop, onSelectStop }) {
+    const activeSubwayKeys = new Set();
     for (const st of subwayStations) {
+      activeSubwayKeys.add(st.name);
       const isSel = selectedStop?.kind === 'subway' && selectedStop.name === st.name;
       const existing = this.subwayMarkers.get(st.name);
       if (existing) {
+        existing.el._stationRef = st;
         existing.el.classList.toggle('is-selected', isSel);
+        if (existing.lat !== st.lat || existing.lng !== st.lng) {
+          existing.marker.setLatLng([st.lat, st.lng]);
+          existing.lat = st.lat;
+          existing.lng = st.lng;
+        }
       } else {
         const el = createSubwayStationElement(st, isSel, onSelectStop);
         const marker = window.L.marker([st.lat, st.lng], {
@@ -497,28 +646,47 @@ class LeafletMapAdapter {
           zIndexOffset: 220,
         }).addTo(this.map);
         marker.getElement()?.appendChild(el);
-        this.subwayMarkers.set(st.name, { marker, el });
+        this.subwayMarkers.set(st.name, { marker, el, lat: st.lat, lng: st.lng });
+      }
+    }
+    for (const [name, entry] of this.subwayMarkers.entries()) {
+      if (!activeSubwayKeys.has(name)) {
+        this.map.removeLayer(entry.marker);
+        this.subwayMarkers.delete(name);
       }
     }
 
-    for (const bs of busStops) {
-      const isSel = selectedStop?.kind === 'bus' && selectedStop.id === bs.id;
-      const existing = this.busStopMarkers.get(bs.id);
-      if (!showBusStops) {
-        if (existing && this.map.hasLayer(existing.marker)) this.map.removeLayer(existing.marker);
-        continue;
+    const activeBusKeys = new Set();
+    if (showBusStops) {
+      for (const bs of busStops) {
+        activeBusKeys.add(bs.id);
+        const isSel = selectedStop?.kind === 'bus' && selectedStop.id === bs.id;
+        const existing = this.busStopMarkers.get(bs.id);
+        if (existing) {
+          existing.el._stopRef = bs;
+          if (!this.map.hasLayer(existing.marker)) existing.marker.addTo(this.map);
+          existing.el.classList.toggle('is-selected', isSel);
+          existing.el.classList.toggle('is-compact', compactStops && !isSel);
+          if (existing.lat !== bs.lat || existing.lng !== bs.lng) {
+            existing.marker.setLatLng([bs.lat, bs.lng]);
+            existing.lat = bs.lat;
+            existing.lng = bs.lng;
+          }
+        } else {
+          const el = createBusStopElement(bs, isSel, compactStops, onSelectStop);
+          const marker = window.L.marker([bs.lat, bs.lng], {
+            icon: window.L.divIcon({ html: '', className: 'leaflet-stop-host', iconSize: [0, 0] }),
+            zIndexOffset: 260,
+          }).addTo(this.map);
+          marker.getElement()?.appendChild(el);
+          this.busStopMarkers.set(bs.id, { marker, el, lat: bs.lat, lng: bs.lng });
+        }
       }
-      if (existing) {
-        if (!this.map.hasLayer(existing.marker)) existing.marker.addTo(this.map);
-        existing.el.classList.toggle('is-selected', isSel);
-      } else {
-        const el = createBusStopElement(bs, isSel, onSelectStop);
-        const marker = window.L.marker([bs.lat, bs.lng], {
-          icon: window.L.divIcon({ html: '', className: 'leaflet-stop-host', iconSize: [0, 0] }),
-          zIndexOffset: 260,
-        }).addTo(this.map);
-        marker.getElement()?.appendChild(el);
-        this.busStopMarkers.set(bs.id, { marker, el });
+    }
+    for (const [id, entry] of this.busStopMarkers.entries()) {
+      if (!activeBusKeys.has(id)) {
+        this.map.removeLayer(entry.marker);
+        this.busStopMarkers.delete(id);
       }
     }
   }

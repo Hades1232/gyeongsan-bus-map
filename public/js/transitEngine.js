@@ -28,21 +28,31 @@ export function bearingToKorean(deg) {
 }
 
 export function formatEta(seconds) {
-  if (seconds <= 35) return '곧 도착';
+  if (seconds <= 40) return '곧 도착';
   return `${Math.max(1, Math.round(seconds / 60))}분 후`;
 }
 
+/**
+ * 실제 곡선 선로/도로 폴리라인(trackPoints)이 있으면 그 위를 따라 기하 구조를 생성하고,
+ * 각 정류장/역을 선로 상의 누적 거리(stopDists)에 매핑한다.
+ */
 function buildRouteGeometry(route) {
-  const stops = route.stops;
+  const pts =
+    Array.isArray(route.trackPoints) && route.trackPoints.length >= 2
+      ? route.trackPoints
+      : route.stops || [];
+
   const segments = [];
   let totalMeters = 0;
-  for (let i = 0; i < stops.length - 1; i++) {
-    const a = stops[i];
-    const b = stops[i + 1];
-    const len = Math.max(60, haversineMeters(a.lat, a.lng, b.lat, b.lng));
+
+  for (let i = 0; i < pts.length - 1; i++) {
+    const a = pts[i];
+    const b = pts[i + 1];
+    const len = haversineMeters(a.lat, a.lng, b.lat, b.lng);
+    if (len < 1) continue;
     segments.push({
-      fromIdx: i,
-      toIdx: i + 1,
+      a,
+      b,
       startDist: totalMeters,
       endDist: totalMeters + len,
       length: len,
@@ -51,39 +61,119 @@ function buildRouteGeometry(route) {
     });
     totalMeters += len;
   }
-  return { segments, totalMeters };
+
+  // 각 역/정류장을 가장 가까운 폴리라인 누적 거리로 투영
+  const stops = route.stops || [];
+  const stopDists = stops.map((stop, idx) => {
+    if (segments.length === 0) return 0;
+    let bestD = Infinity;
+    let bestDist = (idx / Math.max(1, stops.length - 1)) * totalMeters;
+
+    for (const seg of segments) {
+      const dA = haversineMeters(stop.lat, stop.lng, seg.a.lat, seg.a.lng);
+      if (dA < bestD) {
+        bestD = dA;
+        bestDist = seg.startDist;
+      }
+      const dB = haversineMeters(stop.lat, stop.lng, seg.b.lat, seg.b.lng);
+      if (dB < bestD) {
+        bestD = dB;
+        bestDist = seg.endDist;
+      }
+    }
+    return bestDist;
+  });
+
+  return { segments, totalMeters: Math.max(1, totalMeters), stopDists };
 }
 
 function sampleRoutePoint(route, geom, distMeters, direction) {
-  const stops = route.stops;
+  const stops = route.stops || [];
   const clamped = Math.max(0, Math.min(geom.totalMeters - 0.01, distMeters));
-  let seg = geom.segments[geom.segments.length - 1];
-  for (let i = 0; i < geom.segments.length; i++) {
-    if (clamped >= geom.segments[i].startDist && clamped <= geom.segments[i].endDist) {
-      seg = geom.segments[i];
+  const segs = geom.segments;
+
+  if (!segs.length) {
+    const fallback = stops[0] || { lat: 35.8335, lng: 128.739, name: '' };
+    return {
+      lat: fallback.lat,
+      lng: fallback.lng,
+      heading: 0,
+      prevStopIdx: 0,
+      nextStopIdx: 0,
+      prevStop: fallback,
+      nextStop: fallback,
+      distToNext: 0,
+      distFromPrev: 0,
+    };
+  }
+
+  // 이진 탐색으로 현재 거리가 속한 선분 조회
+  let lo = 0;
+  let hi = segs.length - 1;
+  let seg = segs[hi];
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const s = segs[mid];
+    if (clamped < s.startDist) hi = mid - 1;
+    else if (clamped > s.endDist) lo = mid + 1;
+    else {
+      seg = s;
       break;
     }
   }
-  const ratio = (clamped - seg.startDist) / seg.length;
-  const a = stops[seg.fromIdx];
-  const b = stops[seg.toIdx];
-  const prevStopIdx = direction === 1 ? seg.fromIdx : seg.toIdx;
-  const nextStopIdx = direction === 1 ? seg.toIdx : seg.fromIdx;
+
+  const ratio = Math.max(0, Math.min(1, (clamped - seg.startDist) / Math.max(0.01, seg.length)));
+  const lat = seg.a.lat + (seg.b.lat - seg.a.lat) * ratio;
+  const lng = seg.a.lng + (seg.b.lng - seg.a.lng) * ratio;
+
+  // 현재 거리에 해당하는 직전/다음 역 인덱스 계산
+  const stopDists = geom.stopDists || [];
+  let prevStopIdx = 0;
+  let nextStopIdx = Math.max(0, stops.length - 1);
+
+  if (stops.length >= 2) {
+    if (direction === 1) {
+      let foundNext = stops.length - 1;
+      for (let i = 0; i < stopDists.length; i++) {
+        if (stopDists[i] > clamped + 5) {
+          foundNext = i;
+          break;
+        }
+      }
+      nextStopIdx = foundNext;
+      prevStopIdx = Math.max(0, foundNext - 1);
+    } else {
+      let foundNext = 0;
+      for (let i = stopDists.length - 1; i >= 0; i--) {
+        if (stopDists[i] < clamped - 5) {
+          foundNext = i;
+          break;
+        }
+      }
+      nextStopIdx = foundNext;
+      prevStopIdx = Math.min(stops.length - 1, foundNext + 1);
+    }
+  }
+
+  const nextStopDist = stopDists[nextStopIdx] ?? clamped;
+  const prevStopDist = stopDists[prevStopIdx] ?? clamped;
+
   return {
-    lat: a.lat + (b.lat - a.lat) * ratio,
-    lng: a.lng + (b.lng - a.lng) * ratio,
+    lat,
+    lng,
     heading: direction === 1 ? seg.bearingFwd : seg.bearingRev,
     prevStopIdx,
     nextStopIdx,
-    prevStop: stops[prevStopIdx],
-    nextStop: stops[nextStopIdx],
-    distToNext: direction === 1 ? seg.endDist - clamped : clamped - seg.startDist,
-    distFromPrev: direction === 1 ? clamped - seg.startDist : seg.endDist - clamped,
+    prevStop: stops[prevStopIdx] || { name: '' },
+    nextStop: stops[nextStopIdx] || { name: '' },
+    distToNext: Math.abs(nextStopDist - clamped),
+    distFromPrev: Math.abs(clamped - prevStopDist),
   };
 }
 
 export class TransitEngine {
   constructor() {
+    this.routes = new Map();
     this.geometries = new Map();
     this.vehicles = new Map();
     this.liveOverrideRoutes = new Map();
@@ -91,9 +181,56 @@ export class TransitEngine {
     this.speedMultiplier = 1.0;
 
     for (const route of ALL_ROUTES) {
+      this.routes.set(route.id, route);
       this.geometries.set(route.id, buildRouteGeometry(route));
     }
     this._seedSimulatedVehicles();
+  }
+
+  registerDynamicRoute(route) {
+    if (!route?.id) return;
+    this.routes.set(route.id, route);
+    if (route.stops?.length >= 2 || route.trackPoints?.length >= 2) {
+      this.geometries.set(route.id, buildRouteGeometry(route));
+    }
+  }
+
+  /**
+   * 실제 OSM 곡선 선로 또는 OSRM 도로 스냅 경로가 도착하면 지오메트리를 교체하고
+   * 시뮬레이션 차량을 즉시 실제 선로/도로 위로 재배치한다.
+   */
+  updateRouteGeometry(routeId, { stops = null, trackPoints = null } = {}) {
+    const route = this.routes.get(routeId);
+    if (!route) return;
+    if (Array.isArray(stops) && stops.length >= 2) {
+      route.stops = stops;
+    }
+    if (Array.isArray(trackPoints) && trackPoints.length >= 2) {
+      route.trackPoints = trackPoints;
+    }
+    const prevGeom = this.geometries.get(routeId);
+    const nextGeom = buildRouteGeometry(route);
+    this.geometries.set(routeId, nextGeom);
+
+    const prevTotal = prevGeom?.totalMeters || 1;
+    const startName = route.stops?.[0]?.name || '';
+    const endName = route.stops?.[route.stops.length - 1]?.name || '';
+
+    for (const v of this.vehicles.values()) {
+      if (v.routeId !== routeId || v.isLiveApi) continue;
+      const ratio = Math.max(0.02, Math.min(0.98, v.dist / prevTotal));
+      v.dist = ratio * nextGeom.totalMeters;
+      const sample = sampleRoutePoint(route, nextGeom, v.dist, v.direction);
+      v.lat = sample.lat;
+      v.lng = sample.lng;
+      v.heading = sample.heading;
+      v.prevStopIdx = sample.prevStopIdx;
+      v.nextStopIdx = sample.nextStopIdx;
+      v.nextStopName = sample.nextStop.name;
+      if (startName && endName) {
+        v.directionLabel = v.direction === 1 ? `${endName} 방면` : `${startName} 방면`;
+      }
+    }
   }
 
   _seedSimulatedVehicles() {
@@ -151,11 +288,12 @@ export class TransitEngine {
   }
 
   injectLiveApiBuses(routeId, apiBuses, sourceLabel = 'TAGO GPS') {
-    const route = ALL_ROUTES.find((r) => r.id === routeId);
+    const route = this.routes.get(routeId);
     if (!route || !Array.isArray(apiBuses) || apiBuses.length === 0) return;
 
     const activeIds = new Set();
     const now = Date.now();
+    const stops = route.stops || [];
 
     for (const b of apiBuses) {
       const vid = `live-${routeId}-${b.plateNo || b.id}`;
@@ -164,7 +302,7 @@ export class TransitEngine {
 
       let nearestIdx = 0;
       let minD = Infinity;
-      route.stops.forEach((s, idx) => {
+      stops.forEach((s, idx) => {
         const d = haversineMeters(b.lat, b.lng, s.lat, s.lng);
         if (d < minD) {
           minD = d;
@@ -172,10 +310,13 @@ export class TransitEngine {
         }
       });
 
-      const nextIdx = Math.min(route.stops.length - 1, nearestIdx + 1);
-      const nextStop = route.stops[nextIdx];
-      const distToNext = haversineMeters(b.lat, b.lng, nextStop.lat, nextStop.lng);
+      const nextIdx = stops.length ? Math.min(stops.length - 1, nearestIdx + 1) : 0;
+      const nextStop = stops[nextIdx] || null;
+      const distToNext = nextStop ? haversineMeters(b.lat, b.lng, nextStop.lat, nextStop.lng) : 300;
       const spd = Number.isFinite(b.speedKmh) ? b.speedKmh : 0;
+      const heading = Number.isFinite(b.heading) && b.heading !== 0 ? b.heading : prev?.heading ?? 0;
+
+      const endLabel = stops.length ? `${stops[stops.length - 1].name} 방면` : route.summary || '실시간 운행';
 
       this.vehicles.set(vid, {
         id: vid,
@@ -184,22 +325,22 @@ export class TransitEngine {
         routeNo: b.routeNo || route.routeNo,
         routeName: route.name,
         city: route.city || 'gyeongsan',
-        color: route.color,
+        color: route.color || '#0D9488',
         plateNo: b.plateNo || '실시간 차량',
         lowFloor: Boolean(b.lowFloor),
         direction: 1,
-        directionLabel: `${route.stops[route.stops.length - 1].name} 방면`,
+        directionLabel: b.currentStopName ? `${b.currentStopName} 부근` : endLabel,
         dist: 0,
         lat: prev ? prev.lat : b.lat,
         lng: prev ? prev.lng : b.lng,
         targetLat: b.lat,
         targetLng: b.lng,
-        heading: Number.isFinite(b.heading) ? b.heading : prev?.heading ?? 0,
+        heading,
         speedKmh: spd,
         status: spd < 3 ? '정차 중' : '실시간 운행',
         prevStopIdx: nearestIdx,
         nextStopIdx: nextIdx,
-        nextStopName: nextStop?.name || b.currentStopName || '',
+        nextStopName: b.currentStopName || nextStop?.name || '-',
         etaSec: Math.max(20, Math.round(distToNext / Math.max(5.5, spd / 3.6))),
         signalType: b.signalType || sourceLabel,
         isLiveApi: true,
@@ -239,9 +380,9 @@ export class TransitEngine {
 
       if (this.liveOverrideRoutes.has(v.routeId)) continue;
 
-      const route = ALL_ROUTES.find((r) => r.id === v.routeId);
+      const route = this.routes.get(v.routeId);
       const geom = this.geometries.get(v.routeId);
-      if (!route || !geom) continue;
+      if (!route || !geom || !route.stops?.length) continue;
 
       if (v.dwellRemaining > 0) {
         v.dwellRemaining = Math.max(0, v.dwellRemaining - dtSec * this.speedMultiplier);
@@ -313,38 +454,30 @@ export class TransitEngine {
     const out = [];
     const active = this.getActiveVehicles();
     const inCoreZone = target.lng >= 128.69;
+    const allBusRoutes = Array.from(this.routes.values()).filter((r) => r.mode === 'bus');
     const candidates =
       target.kind === 'subway'
         ? inCoreZone
-          ? [...SUBWAY_LINES, ...BUS_ROUTES]
+          ? [...SUBWAY_LINES, ...allBusRoutes]
           : SUBWAY_LINES
-        : BUS_ROUTES;
+        : allBusRoutes;
 
     for (const route of candidates) {
       const geom = this.geometries.get(route.id);
-      if (!geom) continue;
+      if (!geom || !route.stops?.length) continue;
 
       let matchedIdx = -1;
       let bestD = Infinity;
       route.stops.forEach((s, idx) => {
         const d = haversineMeters(target.lat, target.lng, s.lat, s.lng);
-        if ((s.id === target.id || d < 240) && d < bestD) {
+        if ((s.id === target.id || d < 260) && d < bestD) {
           bestD = d;
           matchedIdx = idx;
         }
       });
       if (matchedIdx === -1) continue;
 
-      let stopDist = 0;
-      for (const seg of geom.segments) {
-        if (seg.fromIdx === matchedIdx) {
-          stopDist = seg.startDist;
-          break;
-        }
-        if (seg.toIdx === matchedIdx) {
-          stopDist = seg.endDist;
-        }
-      }
+      const stopDist = geom.stopDists?.[matchedIdx] ?? 0;
 
       for (const v of active) {
         if (v.routeId !== route.id) continue;

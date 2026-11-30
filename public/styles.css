@@ -576,7 +576,7 @@ button { cursor: pointer; }
 
 .bus-stop-pin {
   position: relative;
-  transform: translate(-50%, -50%);
+  transform: translate(-10px, -50%);
   border: none;
   background: transparent;
   padding: 0;
@@ -587,6 +587,7 @@ button { cursor: pointer; }
 }
 
 .bus-stop-icon {
+  flex-shrink: 0;
   width: 20px;
   height: 20px;
   border-radius: 6px;
@@ -611,6 +612,14 @@ button { cursor: pointer; }
   box-shadow: 0 1px 4px rgba(15, 23, 42, 0.12);
 }
 
+.bus-stop-pin.is-compact .bus-stop-label {
+  display: none;
+}
+
+.bus-stop-pin.is-compact:hover .bus-stop-label {
+  display: inline-block;
+}
+
 .bus-stop-pin.is-selected .bus-stop-icon {
   background: var(--accent);
   border-color: #ffffff;
@@ -626,7 +635,7 @@ button { cursor: pointer; }
 
 .subway-pin {
   position: relative;
-  transform: translate(-50%, -50%);
+  transform: translate(-6px, -50%);
   border: none;
   background: transparent;
   padding: 0;
@@ -637,6 +646,7 @@ button { cursor: pointer; }
 }
 
 .subway-dot {
+  flex-shrink: 0;
   width: 12px;
   height: 12px;
   border-radius: 50%;
