@@ -28,8 +28,14 @@ export function bearingToKorean(deg) {
 }
 
 export function formatEta(seconds) {
-  if (seconds <= 40) return '곧 도착';
-  return `${Math.max(1, Math.round(seconds / 60))}분 후`;
+  const sec = Math.max(0, Math.round(Number(seconds) || 0));
+  if (sec <= 45) return '곧 도착';
+  if (sec < 180) {
+    const m = Math.floor(sec / 60);
+    const s = sec % 60;
+    return `${m}분 ${String(s).padStart(2, '0')}초`;
+  }
+  return `${Math.max(1, Math.ceil(sec / 60))}분 후`;
 }
 
 function angleDiffDeg(fromDeg, toDeg) {
@@ -736,6 +742,13 @@ export class TransitEngine {
 
   _tickLiveBus(v, dtSec, nowWall) {
     if (!Number.isFinite(v.targetLat) || !Number.isFinite(v.targetLng)) return;
+
+    const apiAgeSec = Math.max(0, (nowWall - (v.updatedAt || nowWall)) / 1000);
+    if (apiAgeSec > 70) {
+      v.status = '수신 지연';
+      v.speedKmh = null;
+      return;
+    }
 
     const tracks = this.routeTrackGeoms.get(v.routeId);
     const track =

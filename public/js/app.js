@@ -138,6 +138,10 @@ const state = {
   liveApiActive: false,
   liveApiSource: null,
   liveDiag: { daegu: null, gyeongsan: null },
+  ultraDiag: { daegu: null, gyeongsan: null },
+  quotaExceeded: false,
+  quotaToastShown: false,
+  pollIntervalMs: 15000,
   emptyLiveToastShown: new Set(),
 };
 
@@ -211,6 +215,8 @@ let livePollTimer = null;
 let arrivalRefreshTimer = null;
 let viewportDebounceTimer = null;
 let searchDebounceTimer = null;
+let livePollInFlight = false;
+let lastLivePollAt = 0;
 let lastUiTs = 0;
 
 function savePinnedRoutes() {
@@ -258,8 +264,10 @@ function showToast(msg) {
 function updateStatusPill() {
   const isKakao = state.mapEngineType === 'kakao';
   const liveReady = hasAnyDataKey();
-  dom.apiStatusDot.classList.toggle('is-live', isKakao || liveReady);
-  if (isKakao && state.liveApiActive) {
+  dom.apiStatusDot.classList.toggle('is-live', (isKakao || liveReady) && !state.quotaExceeded);
+  if (state.quotaExceeded) {
+    dom.apiStatusText.textContent = 'API 한도 초과';
+  } else if (isKakao && state.liveApiActive) {
     dom.apiStatusText.textContent = `카카오맵 · ${state.liveApiSource || '실시간'}`;
   } else if (isKakao && state.liveBusStops.size > 0) {
     dom.apiStatusText.textContent = '카카오맵 · TAGO 연동';
@@ -837,96 +845,158 @@ function getVisibleVehicles() {
 
 /* ==================== Live Public API Polling for Pinned / Active Routes ==================== */
 
+const POLL_MS_ULTRA = 5000;
+const POLL_MS_TAGO = 15000;
+const ARRIVAL_REFRESH_MS = 20000;
+
 function formatLiveSourceLabel(src) {
   if (src === 'ULTRA_GNSS') return '초정밀 GNSS';
   if (src === 'DAEGU_BIS') return '대구 BIS';
+  if (src === 'QUOTA_EXCEEDED') return '한도 초과';
   return 'TAGO GPS';
 }
 
 async function pollLiveBusesForRoutes() {
-  if (!hasAnyDataKey()) return;
+  if (!hasAnyDataKey() || document.hidden || livePollInFlight) return;
   const targetRouteIds = new Set([...state.pinnedRouteIds, ...state.activeStopRouteIds]);
   if (state.focusedRouteId) targetRouteIds.add(state.focusedRouteId);
   if (targetRouteIds.size === 0) return;
 
+  livePollInFlight = true;
+  lastLivePollAt = Date.now();
   const headers = buildApiHeaders();
   let anyUpdated = false;
+  let sawUltraLive = false;
+  let sawQuotaError = false;
 
-  await Promise.allSettled(
-    Array.from(targetRouteIds).map(async (rid) => {
-      const route = findRouteById(rid);
-      if (!route || route.mode !== 'bus') return;
+  try {
+    await Promise.allSettled(
+      Array.from(targetRouteIds).map(async (rid) => {
+        const route = findRouteById(rid);
+        if (!route || route.mode !== 'bus') return;
 
-      // 활성화된 버스 노선의 도로 스냅 경로를 백그라운드 확보
-      ensureBusRouteGeometry(route);
+        // 활성화된 버스 노선의 도로 스냅 경로를 백그라운드 확보
+        ensureBusRouteGeometry(route);
 
-      try {
-        const meta = await resolveTagoRouteMeta(route);
-        const city = meta?.city || (route.city === 'daegu' ? 'daegu' : 'gyeongsan');
-        const cityCode = meta?.cityCode || route.cityCode || (city === 'daegu' ? '22' : '37100');
-        const qs = new URLSearchParams({
-          city,
-          cityCode,
-          routeNo: route.routeNo,
-          routeId: meta?.id || route.tagoRouteId || '',
-        });
-        const liveRes = await fetch(`/api/buses/live?${qs.toString()}`, { headers });
-        if (!liveRes.ok) return;
-        const liveJson = await liveRes.json();
-
-        const buses = Array.isArray(liveJson.buses) ? liveJson.buses : [];
-        const srcLabel = formatLiveSourceLabel(liveJson.source);
-
-        if (liveJson.activeRouteId) {
-          const resolvedCode = String(liveJson.activeCityCode || cityCode);
-          route.tagoRouteId = liveJson.activeRouteId;
-          route.cityCode = resolvedCode;
-          state.tagoRouteLookup.set(route.id, {
-            id: liveJson.activeRouteId,
-            cityCode: resolvedCode,
-            city: resolvedCode === '22' ? 'daegu' : 'gyeongsan',
-          });
-        }
-
-        const diagKey = route.city === 'daegu' || cityCode === '22' ? 'daegu' : 'gyeongsan';
-        const prevDiag = state.liveDiag[diagKey];
-        if (buses.length > 0 || !prevDiag || prevDiag.count === 0 || Date.now() - prevDiag.updatedAt > 18000) {
-          state.liveDiag[diagKey] = {
+        try {
+          const meta = await resolveTagoRouteMeta(route);
+          const city = meta?.city || (route.city === 'daegu' ? 'daegu' : 'gyeongsan');
+          const cityCode = meta?.cityCode || route.cityCode || (city === 'daegu' ? '22' : '37100');
+          const qs = new URLSearchParams({
+            city,
+            cityCode,
             routeNo: route.routeNo,
-            count: buses.length,
-            source: srcLabel,
-            errors: Array.isArray(liveJson.diag?.errors) ? liveJson.diag.errors : [],
-            updatedAt: Date.now(),
-          };
-        }
-
-        if (liveJson.live && buses.length > 0) {
-          state.transit.injectLiveApiBuses(route.id, buses, srcLabel);
-          state.liveApiActive = true;
-          state.liveApiSource = srcLabel;
-          state.emptyLiveToastShown.delete(route.id);
-          anyUpdated = true;
-
-          // 현재 열려 있는 실정류장에 도착하는 노선의 실시간 차량들을 지도 표시 집합에 포함
-          if (state.activeStopRouteIds.has(route.id)) {
-            for (const v of state.transit.getVehiclesByRoute(route.id)) {
-              state.activeStopVehicleIds.add(v.id);
-            }
+            routeId: meta?.id || route.tagoRouteId || '',
+          });
+          if (Array.isArray(route.activeCandidates) && route.activeCandidates.length > 0) {
+            qs.set('locked', '1');
+            qs.set(
+              'active',
+              route.activeCandidates.map((c) => `${c.cityCode}:${c.routeId}`).join(',')
+            );
           }
-        } else if (
-          route.isDynamicTago &&
-          state.pinnedRouteIds.has(route.id) &&
-          state.transit.getVehiclesByRoute(route.id).length === 0 &&
-          !state.emptyLiveToastShown.has(route.id)
-        ) {
-          state.emptyLiveToastShown.add(route.id);
-          showToast(`${route.routeNo}번 실시간 차량이 조회되지 않았습니다. (운행시간 외 또는 상단 설정 확인)`);
+
+          const liveRes = await fetch(`/api/buses/live?${qs.toString()}`, { headers });
+          if (!liveRes.ok) return;
+          const liveJson = await liveRes.json();
+
+          const buses = Array.isArray(liveJson.buses) ? liveJson.buses : [];
+          const srcLabel = formatLiveSourceLabel(liveJson.source);
+          const diagKey = route.city === 'daegu' || cityCode === '22' ? 'daegu' : 'gyeongsan';
+
+          if (liveJson.diag?.ultra) {
+            state.ultraDiag[diagKey] = liveJson.diag.ultra;
+          }
+          if (liveJson.diag?.quotaExceeded || liveJson.source === 'QUOTA_EXCEEDED') {
+            sawQuotaError = true;
+          }
+
+          if (Array.isArray(liveJson.activeRouteIds) && liveJson.activeRouteIds.length > 0 && buses.length > 0) {
+            route.activeCandidates = liveJson.activeRouteIds.slice(0, 2);
+          }
+
+          if (liveJson.activeRouteId) {
+            const resolvedCode = String(liveJson.activeCityCode || cityCode);
+            route.tagoRouteId = liveJson.activeRouteId;
+            route.cityCode = resolvedCode;
+            state.tagoRouteLookup.set(route.id, {
+              id: liveJson.activeRouteId,
+              cityCode: resolvedCode,
+              city: resolvedCode === '22' ? 'daegu' : 'gyeongsan',
+            });
+          }
+
+          const prevDiag = state.liveDiag[diagKey];
+          if (
+            buses.length > 0 ||
+            liveJson.diag?.quotaExceeded ||
+            !prevDiag ||
+            prevDiag.count === 0 ||
+            Date.now() - prevDiag.updatedAt > 25000
+          ) {
+            state.liveDiag[diagKey] = {
+              routeNo: route.routeNo,
+              count: buses.length,
+              source: srcLabel,
+              mode: liveJson.diag?.mode || '',
+              quotaExceeded: Boolean(liveJson.diag?.quotaExceeded),
+              errors: Array.isArray(liveJson.diag?.errors) ? liveJson.diag.errors : [],
+              updatedAt: Date.now(),
+            };
+          }
+
+          if (liveJson.live && buses.length > 0) {
+            state.transit.injectLiveApiBuses(route.id, buses, srcLabel);
+            state.liveApiActive = true;
+            state.liveApiSource = srcLabel;
+            state.quotaExceeded = false;
+            state.emptyLiveToastShown.delete(route.id);
+            if (liveJson.source === 'ULTRA_GNSS') sawUltraLive = true;
+            anyUpdated = true;
+
+            // 현재 열려 있는 실정류장에 도착하는 노선의 실시간 차량들을 지도 표시 집합에 포함
+            if (state.activeStopRouteIds.has(route.id)) {
+              for (const v of state.transit.getVehiclesByRoute(route.id)) {
+                state.activeStopVehicleIds.add(v.id);
+              }
+            }
+          } else if (
+            route.isDynamicTago &&
+            state.pinnedRouteIds.has(route.id) &&
+            state.transit.getVehiclesByRoute(route.id).length === 0 &&
+            !state.emptyLiveToastShown.has(route.id) &&
+            !liveJson.diag?.quotaExceeded
+          ) {
+            state.emptyLiveToastShown.add(route.id);
+            showToast(`${route.routeNo}번 실시간 차량이 조회되지 않았습니다. (운행시간 외 또는 상단 설정 확인)`);
+          }
+        } catch {
+          // keep smooth fallback on individual failure
         }
-      } catch {
-        // keep smooth fallback on individual failure
-      }
-    })
-  );
+      })
+    );
+  } finally {
+    livePollInFlight = false;
+  }
+
+  if (sawQuotaError) {
+    state.quotaExceeded = true;
+    updateStatusPill();
+    if (!state.quotaToastShown) {
+      state.quotaToastShown = true;
+      showToast('공공데이터포털 일일 호출 한도를 초과했습니다. 상단 설정에서 상세 상태를 확인하세요.');
+    }
+  }
+
+  // 초정밀 GNSS가 활성화된 경우 5초, TAGO/대구 BIS는 15초로 폴링 주기 자동 조절
+  const desiredPollMs = sawUltraLive ? POLL_MS_ULTRA : POLL_MS_TAGO;
+  if (desiredPollMs !== state.pollIntervalMs) {
+    state.pollIntervalMs = desiredPollMs;
+    if (!document.hidden && livePollTimer) {
+      clearInterval(livePollTimer);
+      livePollTimer = setInterval(pollLiveBusesForRoutes, state.pollIntervalMs);
+    }
+  }
 
   if (anyUpdated) {
     updateStatusPill();
@@ -939,11 +1009,12 @@ async function pollLiveBusesForRoutes() {
   }
 }
 
-function scheduleLivePolling() {
+function scheduleLivePolling({ immediate = true } = {}) {
   clearInterval(livePollTimer);
-  if (!hasAnyDataKey()) return;
-  pollLiveBusesForRoutes();
-  livePollTimer = setInterval(pollLiveBusesForRoutes, 5500);
+  livePollTimer = null;
+  if (!hasAnyDataKey() || document.hidden) return;
+  if (immediate) pollLiveBusesForRoutes();
+  livePollTimer = setInterval(pollLiveBusesForRoutes, state.pollIntervalMs || POLL_MS_TAGO);
 }
 
 /* ==================== Real TAGO Stop Arrivals ==================== */
@@ -968,7 +1039,7 @@ function findCoLocatedOppositeCityStop(stop) {
 }
 
 async function fetchLiveArrivalsForStop(stop) {
-  if (!stop || stop.kind !== 'bus' || !stop.isRealTago || !hasAnyDataKey()) return;
+  if (!stop || stop.kind !== 'bus' || !stop.isRealTago || !hasAnyDataKey() || document.hidden) return;
 
   const isFirst = !state.liveStopArrivals || state.liveStopArrivals.stopId !== stop.id;
   if (isFirst) {
@@ -995,15 +1066,16 @@ async function fetchLiveArrivalsForStop(stop) {
             nodeId: st.id,
           });
           const res = await fetch(`/api/buses/arrivals?${qs.toString()}`, { headers });
-          if (!res.ok) return { st, live: false, arrivals: [] };
+          if (!res.ok) return { st, live: false, arrivals: [], error: '' };
           const json = await res.json();
           return {
             st,
             live: Boolean(json.live),
             arrivals: Array.isArray(json.arrivals) ? json.arrivals : [],
+            error: String(json.error || ''),
           };
         } catch {
-          return { st, live: false, arrivals: [] };
+          return { st, live: false, arrivals: [], error: '' };
         }
       })
     );
@@ -1014,6 +1086,10 @@ async function fetchLiveArrivalsForStop(stop) {
     let anyLive = false;
     for (const r of responses) {
       if (r.live) anyLive = true;
+      if (r.error && /LIMITED_NUMBER|QUOTA|429/i.test(r.error)) {
+        state.quotaExceeded = true;
+        updateStatusPill();
+      }
       for (const a of r.arrivals) {
         const effCityCode = String(a.cityCode || r.st.cityCode || '37100');
         const route = ensureBusRoute({
@@ -1027,6 +1103,7 @@ async function fetchLiveArrivalsForStop(stop) {
           routeNo: route.routeNo,
           color: route.color,
           directionLabel: a.routeType || route.summary,
+          baseEtaSec: a.arrTimeSec,
           etaSec: a.arrTimeSec,
           stopsAway: a.arrPrevStops,
           lowFloor: a.lowFloor,
@@ -1054,8 +1131,8 @@ async function fetchLiveArrivalsForStop(stop) {
       fetchedAt: Date.now(),
     };
 
-    // 상위 6개 도착 노선의 실시간 버스 위치를 지도에 즉시 표시
-    const topRouteIds = [...new Set(items.map((x) => x.routeId))].slice(0, 6);
+    // 상위 4개 도착 노선의 실시간 버스 위치를 지도에 표시 (API 트래픽 절감)
+    const topRouteIds = [...new Set(items.map((x) => x.routeId))].slice(0, 4);
     state.activeStopRouteIds = new Set(topRouteIds);
     state.activeStopVehicleIds = new Set();
     for (const rid of topRouteIds) {
@@ -1130,6 +1207,20 @@ function togglePinRoute(routeId) {
   pollLiveBusesForRoutes();
 }
 
+function scheduleArrivalRefresh(stop, { immediate = false } = {}) {
+  clearInterval(arrivalRefreshTimer);
+  arrivalRefreshTimer = null;
+  if (!stop || stop.kind !== 'bus' || !stop.isRealTago || !hasAnyDataKey()) return;
+  if (immediate && !document.hidden) {
+    fetchLiveArrivalsForStop(stop);
+  }
+  arrivalRefreshTimer = setInterval(() => {
+    if (!document.hidden && state.selectedStop?.id === stop.id) {
+      fetchLiveArrivalsForStop(stop);
+    }
+  }, ARRIVAL_REFRESH_MS);
+}
+
 function selectStopOrStation(stop) {
   state.selectedStop = stop;
   state.selectedVehicleId = null;
@@ -1138,6 +1229,7 @@ function selectStopOrStation(stop) {
   state.activeStopVehicleIds.clear();
   state.activeStopRouteIds.clear();
   clearInterval(arrivalRefreshTimer);
+  arrivalRefreshTimer = null;
   dom.vehicleHud.classList.add('hidden');
   state.mapEngine?.panTo(stop.lat, stop.lng, stop.kind === 'bus' ? 16 : 14);
   renderStopSheet();
@@ -1145,10 +1237,7 @@ function selectStopOrStation(stop) {
   syncEmptyHint();
 
   if (stop.kind === 'bus' && stop.isRealTago && hasAnyDataKey()) {
-    fetchLiveArrivalsForStop(stop);
-    arrivalRefreshTimer = setInterval(() => {
-      if (state.selectedStop?.id === stop.id) fetchLiveArrivalsForStop(stop);
-    }, 12000);
+    scheduleArrivalRefresh(stop, { immediate: true });
   } else if (stop.kind === 'bus') {
     pollLiveBusesForRoutes();
   }
@@ -1158,6 +1247,7 @@ function closeStopSheet() {
   state.selectedStop = null;
   state.liveStopArrivals = null;
   clearInterval(arrivalRefreshTimer);
+  arrivalRefreshTimer = null;
   state.activeStopVehicleIds.clear();
   state.activeStopRouteIds.clear();
   dom.stopSheet.classList.add('hidden');
@@ -1177,7 +1267,7 @@ function renderStopSheet() {
   dom.stopKindBadge.style.background = s.kind === 'subway' ? s.color || '#00AA80' : '#0d9488';
   dom.stopTitle.textContent = s.kind === 'subway' ? `${s.name}역` : s.name;
 
-  // 1) 실제 TAGO 정류장 실시간 도착정보 우선 렌더링
+  // 1) 실제 TAGO 정류장 실시간 도착정보 우선 렌더링 (매초 실시간 카운트다운)
   if (s.kind === 'bus' && s.isRealTago && state.liveStopArrivals?.stopId === s.id) {
     const live = state.liveStopArrivals;
     if (live.loading) {
@@ -1187,10 +1277,20 @@ function renderStopSheet() {
     }
 
     const items = live.items || [];
-    dom.stopSub.textContent = `${s.nodeNo ? `정류소 ${s.nodeNo} · ` : ''}TAGO 실시간 도착 예정 ${items.length}건`;
+    const elapsedSec = Math.max(0, Math.floor((Date.now() - (live.fetchedAt || Date.now())) / 1000));
+    const freshness = state.quotaExceeded
+      ? '공공 API 한도 초과'
+      : elapsedSec >= 45
+        ? `${elapsedSec}초 전 갱신(지연)`
+        : `${elapsedSec}초 전 갱신`;
+    dom.stopSub.textContent = `${s.nodeNo ? `정류소 ${s.nodeNo} · ` : ''}도착 예정 ${items.length}건 · ${freshness}`;
 
     if (items.length === 0) {
-      dom.stopArrivalList.innerHTML = `<div style="padding:22px;text-align:center;color:#64748b;font-size:12.5px">현재 도착 예정인 버스가 없습니다. (운행 종료 또는 대기 중)</div>`;
+      dom.stopArrivalList.innerHTML = `<div style="padding:22px;text-align:center;color:#64748b;font-size:12.5px">${
+        state.quotaExceeded
+          ? '공공데이터포털 일일 호출 한도를 초과해 도착 정보를 불러올 수 없습니다.'
+          : '현재 도착 예정인 버스가 없습니다. (운행 종료 또는 대기 중)'
+      }</div>`;
       return;
     }
 
@@ -1199,6 +1299,7 @@ function renderStopSheet() {
       .map((a) => {
         const pinned = state.pinnedRouteIds.has(a.routeId);
         const liveVeh = state.transit.getVehiclesByRoute(a.routeId)[0];
+        const remSec = Math.max(0, (a.baseEtaSec ?? a.etaSec ?? 0) - elapsedSec);
         return `
           <div class="arr-row">
             <button class="arr-main" type="button" ${
@@ -1208,7 +1309,7 @@ function renderStopSheet() {
               <div class="arr-info">
                 <div class="arr-line1">
                   <span class="arr-dir">${escapeHtml(a.directionLabel)}</span>
-                  <span class="arr-eta ${a.etaSec <= 120 ? 'is-soon' : ''}">${formatEta(a.etaSec)}</span>
+                  <span class="arr-eta ${remSec <= 120 ? 'is-soon' : ''}">${formatEta(remSec)}</span>
                 </div>
                 <div class="arr-line2">
                   <span>TAGO 실시간${a.lowFloor ? ' · 저상' : ''}${
@@ -1547,24 +1648,55 @@ function renderSettingsDiag() {
     ? '<span class="diag-badge is-ok">● OSM 실제 선로·역사 정렬 완료</span>'
     : '<span class="diag-badge is-warn">● 실제 선로 로딩 중</span>';
 
+  const formatUltraDiag = (label, u) => {
+    if (!u) return '';
+    if (u.status === 'OK') {
+      return `<div class="diag-row"><span>${label} 초정밀(15157601)</span><span class="diag-badge is-ok">● 수신 정상 (관내 ${u.cityTotalCount}대)</span></div>`;
+    }
+    if (u.status === 'NO_DATA_FOR_REGION') {
+      return `<div class="diag-row"><span>${label} 초정밀(15157601)</span><span class="diag-badge is-warn">● 미송출 지자체 (TAGO 자동 전환)</span></div>`;
+    }
+    if (u.status === 'QUOTA_EXCEEDED') {
+      return `<div class="diag-row"><span>${label} 초정밀(15157601)</span><span class="diag-badge is-warn">● 일일 호출 한도 초과</span></div>`;
+    }
+    if (u.status === 'AUTH_ERROR') {
+      return `<div class="diag-row"><span>${label} 초정밀(15157601)</span><span class="diag-badge is-warn">● 미승인 또는 인증키 오류</span></div>`;
+    }
+    const errTxt = u.error ? ` · ${escapeHtml(String(u.error).slice(0, 50))}` : '';
+    return `<div class="diag-row"><span>${label} 초정밀(15157601)</span><span class="diag-badge is-warn">● 오류${errTxt}</span></div>`;
+  };
+
   const formatCityDiag = (label, d) => {
     if (!d) return '';
-    if (d.count > 0) {
-      return `<div class="diag-row"><span>${label} 실시간 버스</span><span class="diag-badge is-ok">● ${escapeHtml(d.routeNo)}번 ${d.count}대 (${escapeHtml(d.source)})</span></div>`;
+    if (d.quotaExceeded) {
+      return `<div class="diag-row"><span>${label} 실시간 버스</span><span class="diag-badge is-warn">● 일일 API 한도 초과 (자정 초기화)</span></div>`;
     }
-    const errTxt = d.errors?.length ? ` · ${escapeHtml(d.errors[0].slice(0, 60))}` : ' (운행 0대 또는 미승인)';
+    if (d.count > 0) {
+      const modeTag = d.mode === 'locked' ? ' · 절약고정' : d.mode === 'ultra' ? ' · 초정밀' : '';
+      return `<div class="diag-row"><span>${label} 실시간 버스</span><span class="diag-badge is-ok">● ${escapeHtml(d.routeNo)}번 ${d.count}대 (${escapeHtml(d.source)}${modeTag})</span></div>`;
+    }
+    const errTxt = d.errors?.length ? ` · ${escapeHtml(d.errors[0].slice(0, 55))}` : ' (운행 0대 또는 미승인)';
     return `<div class="diag-row"><span>${label} 실시간 버스</span><span class="diag-badge is-warn">● ${escapeHtml(d.routeNo)}번 미수신${errTxt}</span></div>`;
   };
 
+  const pollStatus = hasAnyDataKey()
+    ? `<span class="diag-badge is-ok">● ${Math.round(state.pollIntervalMs / 1000)}초 주기 (백그라운드 자동 중지)</span>`
+    : '<span class="diag-badge is-warn">● 시뮬레이션 모드</span>';
+
   const errBlock = state.lastFallbackReason
     ? `<div class="diag-err"><strong>원인:</strong> ${escapeHtml(state.lastFallbackReason)}</div>`
-    : '';
+    : state.quotaExceeded
+      ? `<div class="diag-err"><strong>트래픽 경고:</strong> 공공데이터포털 일일 호출 한도를 초과했습니다. 내일 초기화되거나 공공데이터포털에서 운영계정 트래픽 증설을 신청해 주세요.</div>`
+      : '';
 
   dom.settingsDiag.innerHTML = `
     <div class="diag-row"><span>지도 엔진</span>${kakaoStatus}</div>
     <div class="diag-row"><span>지하철 선로</span>${metroStatus}</div>
     <div class="diag-row"><span>버스 정류장</span>${stopStatus}</div>
     <div class="diag-row"><span>공공데이터 API</span>${dataStatus}</div>
+    <div class="diag-row"><span>실시간 폴링</span>${pollStatus}</div>
+    ${formatUltraDiag('경산', state.ultraDiag.gyeongsan)}
+    ${formatUltraDiag('대구', state.ultraDiag.daegu)}
     ${formatCityDiag('경산', state.liveDiag.gyeongsan)}
     ${formatCityDiag('대구', state.liveDiag.daegu)}
     <div class="diag-row" style="margin-top:4px"><span>JavaScript SDK 도메인</span><code>${escapeHtml(origin)}</code></div>
@@ -1795,7 +1927,11 @@ function wireEvents() {
     dom.settingsModal.classList.add('hidden');
     state.transit.clearLiveApiOverrides();
     state.liveApiActive = false;
+    state.liveApiSource = null;
     state.liveDiag = { daegu: null, gyeongsan: null };
+    state.ultraDiag = { daegu: null, gyeongsan: null };
+    state.quotaExceeded = false;
+    state.quotaToastShown = false;
     state.emptyLiveToastShown.clear();
     state.liveBusStops.clear();
     state.fetchedStopCells.clear();
@@ -1812,7 +1948,11 @@ function wireEvents() {
     dom.settingsModal.classList.add('hidden');
     state.transit.clearLiveApiOverrides();
     state.liveApiActive = false;
+    state.liveApiSource = null;
     state.liveDiag = { daegu: null, gyeongsan: null };
+    state.ultraDiag = { daegu: null, gyeongsan: null };
+    state.quotaExceeded = false;
+    state.quotaToastShown = false;
     state.emptyLiveToastShown.clear();
     state.liveBusStops.clear();
     state.fetchedStopCells.clear();
@@ -1820,6 +1960,24 @@ function wireEvents() {
     await initMap();
     showToast('데모 모드로 복귀했습니다.');
   });
+}
+
+function handleVisibilityChange() {
+  if (document.hidden) {
+    clearInterval(livePollTimer);
+    livePollTimer = null;
+    clearInterval(arrivalRefreshTimer);
+    arrivalRefreshTimer = null;
+    return;
+  }
+  // 탭이 다시 활성화되면 필요한 경우 즉시 갱신 후 타이머 재개
+  if (hasAnyDataKey()) {
+    const stalePoll = Date.now() - lastLivePollAt > 5000;
+    scheduleLivePolling({ immediate: stalePoll });
+    if (state.selectedStop?.kind === 'bus' && state.selectedStop.isRealTago) {
+      scheduleArrivalRefresh(state.selectedStop, { immediate: true });
+    }
+  }
 }
 
 /* ==================== 60fps Loop ==================== */
@@ -1840,10 +1998,16 @@ function loop(now) {
     }
   }
 
-  if (now - lastUiTs > 850) {
+  if (now - lastUiTs >= 950) {
     lastUiTs = now;
-    if (state.selectedStop && !(state.selectedStop.isRealTago && state.liveStopArrivals?.stopId === state.selectedStop.id)) {
-      renderStopSheet();
+    if (state.selectedStop) {
+      const isLoadingLive =
+        state.selectedStop.isRealTago &&
+        state.liveStopArrivals?.stopId === state.selectedStop.id &&
+        state.liveStopArrivals.loading;
+      if (!isLoadingLive) {
+        renderStopSheet();
+      }
     }
     if (state.selectedVehicleId) renderVehicleHud();
   }
@@ -1853,6 +2017,7 @@ function loop(now) {
 
 async function boot() {
   wireEvents();
+  document.addEventListener('visibilitychange', handleVisibilityChange);
   renderPinnedStrip();
 
   try {
