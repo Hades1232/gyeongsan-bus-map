@@ -1,0 +1,13 @@
+{
+  "name": "daegu-transit-live",
+  "version": "1.0.0",
+  "description": "대구·경산 실시간 초정밀 버스 및 대구 지하철·대경선 지도 앱 (Kakao Map SDK + 공공데이터포털 API)",
+  "type": "module",
+  "scripts": {
+    "start": "node server.mjs",
+    "dev": "node --watch server.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

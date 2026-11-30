@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: gyeongsan-daegu-transit
+    runtime: node
+    plan: free
+    buildCommand: ""
+    startCommand: npm start
+    envVars:
+      - key: KAKAO_JS_KEY
+        sync: false
+      - key: DATA_GO_KR_KEY
+        sync: false
+      - key: ENABLE_ULTRA_PRECISION_API
+        value: "true"

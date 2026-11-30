@@ -1,0 +1,10 @@
+{
+  "name": "대구·경산 라이브 대중교통",
+  "short_name": "대구경산버스",
+  "description": "카카오맵 기반 대구·경산 실시간 버스 위치·속도 및 대구 1·2·3호선·대경선 지도 앱",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#0f172a",
+  "lang": "ko"
+}
