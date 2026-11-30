@@ -62,12 +62,16 @@ function buildRouteGeometry(route) {
     totalMeters += len;
   }
 
-  // 각 역/정류장을 가장 가까운 폴리라인 누적 거리로 투영
-  const stops = route.stops || [];
-  const stopDists = stops.map((stop, idx) => {
+  // 양방향(updown 0/1) 정류장이 섞여 있으면 단일 트랙 방향(updown=0 우선)만 투영해 단조 증가 보장
+  const rawStops = route.stops || [];
+  const hasDir0 = rawStops.some((s) => s.updown === 0);
+  const hasDir1 = rawStops.some((s) => s.updown === 1);
+  const primaryStops = hasDir0 && hasDir1 ? rawStops.filter((s) => s.updown === 0) : rawStops;
+
+  const projectStop = (stop, idx, total) => {
     if (segments.length === 0) return 0;
     let bestD = Infinity;
-    let bestDist = (idx / Math.max(1, stops.length - 1)) * totalMeters;
+    let bestDist = (idx / Math.max(1, total - 1)) * totalMeters;
 
     for (const seg of segments) {
       const dA = haversineMeters(stop.lat, stop.lng, seg.a.lat, seg.a.lng);
@@ -82,13 +86,28 @@ function buildRouteGeometry(route) {
       }
     }
     return bestDist;
-  });
+  };
 
-  return { segments, totalMeters: Math.max(1, totalMeters), stopDists };
+  const stopDists = rawStops.map((s, idx) => projectStop(s, idx, rawStops.length));
+
+  // 진행 거리 순으로 단조 정렬 + 45m 이내 중복 정류장 제거 (연속 정차 무한반복 방지)
+  const projected = primaryStops
+    .map((stop, idx) => ({ stop, dist: projectStop(stop, idx, primaryStops.length) }))
+    .sort((a, b) => a.dist - b.dist);
+
+  const orderedStops = [];
+  for (const item of projected) {
+    if (orderedStops.length === 0 || item.dist - orderedStops[orderedStops.length - 1].dist >= 45) {
+      orderedStops.push(item);
+    }
+  }
+
+  return { segments, totalMeters: Math.max(1, totalMeters), stopDists, orderedStops };
 }
 
 function sampleRoutePoint(route, geom, distMeters, direction) {
-  const stops = route.stops || [];
+  const ordered = geom.orderedStops || [];
+  const stops = ordered.length ? ordered.map((o) => o.stop) : route.stops || [];
   const clamped = Math.max(0, Math.min(geom.totalMeters - 0.01, distMeters));
   const segs = geom.segments;
 
@@ -126,16 +145,15 @@ function sampleRoutePoint(route, geom, distMeters, direction) {
   const lat = seg.a.lat + (seg.b.lat - seg.a.lat) * ratio;
   const lng = seg.a.lng + (seg.b.lng - seg.a.lng) * ratio;
 
-  // 현재 거리에 해당하는 직전/다음 역 인덱스 계산
-  const stopDists = geom.stopDists || [];
+  // 단조 정렬된 orderedStops 기준으로 직전/다음 역 인덱스 계산
   let prevStopIdx = 0;
-  let nextStopIdx = Math.max(0, stops.length - 1);
+  let nextStopIdx = Math.max(0, ordered.length - 1);
 
-  if (stops.length >= 2) {
+  if (ordered.length >= 2) {
     if (direction === 1) {
-      let foundNext = stops.length - 1;
-      for (let i = 0; i < stopDists.length; i++) {
-        if (stopDists[i] > clamped + 5) {
+      let foundNext = ordered.length - 1;
+      for (let i = 0; i < ordered.length; i++) {
+        if (ordered[i].dist > clamped + 8) {
           foundNext = i;
           break;
         }
@@ -144,19 +162,19 @@ function sampleRoutePoint(route, geom, distMeters, direction) {
       prevStopIdx = Math.max(0, foundNext - 1);
     } else {
       let foundNext = 0;
-      for (let i = stopDists.length - 1; i >= 0; i--) {
-        if (stopDists[i] < clamped - 5) {
+      for (let i = ordered.length - 1; i >= 0; i--) {
+        if (ordered[i].dist < clamped - 8) {
           foundNext = i;
           break;
         }
       }
       nextStopIdx = foundNext;
-      prevStopIdx = Math.min(stops.length - 1, foundNext + 1);
+      prevStopIdx = Math.min(ordered.length - 1, foundNext + 1);
     }
   }
 
-  const nextStopDist = stopDists[nextStopIdx] ?? clamped;
-  const prevStopDist = stopDists[prevStopIdx] ?? clamped;
+  const nextStopDist = ordered[nextStopIdx]?.dist ?? clamped;
+  const prevStopDist = ordered[prevStopIdx]?.dist ?? clamped;
 
   return {
     lat,
@@ -164,8 +182,8 @@ function sampleRoutePoint(route, geom, distMeters, direction) {
     heading: direction === 1 ? seg.bearingFwd : seg.bearingRev,
     prevStopIdx,
     nextStopIdx,
-    prevStop: stops[prevStopIdx] || { name: '' },
-    nextStop: stops[nextStopIdx] || { name: '' },
+    prevStop: ordered[prevStopIdx]?.stop || stops[0] || { name: '' },
+    nextStop: ordered[nextStopIdx]?.stop || stops[stops.length - 1] || { name: '' },
     distToNext: Math.abs(nextStopDist - clamped),
     distFromPrev: Math.abs(clamped - prevStopDist),
   };
@@ -313,10 +331,73 @@ export class TransitEngine {
       const nextIdx = stops.length ? Math.min(stops.length - 1, nearestIdx + 1) : 0;
       const nextStop = stops[nextIdx] || null;
       const distToNext = nextStop ? haversineMeters(b.lat, b.lng, nextStop.lat, nextStop.lng) : 300;
-      const spd = Number.isFinite(b.speedKmh) ? b.speedKmh : 0;
-      const heading = Number.isFinite(b.heading) && b.heading !== 0 ? b.heading : prev?.heading ?? 0;
 
+      // 클라이언트 측 영속 GPS 이동 이력 기반 속도·방향각 산출 (서버리스 콜드스타트 및 TAGO 15~30초 갱신 간격 대응)
+      const prevGpsLat = prev?.lastGpsLat ?? b.lat;
+      const prevGpsLng = prev?.lastGpsLng ?? b.lng;
+      const firstSeenAt = prev?.firstSeenAt ?? now;
+      let lastGpsLat = prevGpsLat;
+      let lastGpsLng = prevGpsLng;
+      let lastMovedAt = prev?.lastMovedAt ?? now;
+      let lastStopOrder = prev?.lastStopOrder ?? (b.stopOrder || 0);
+
+      const movedMeters = prev ? haversineMeters(prevGpsLat, prevGpsLng, b.lat, b.lng) : 0;
+      const stopChanged = Boolean(prev && b.stopOrder && b.stopOrder !== prev.lastStopOrder);
+
+      let spd = null;
+      let heading = prev?.heading ?? (Number.isFinite(b.heading) ? b.heading : 0);
+
+      if (b.hasNativeSpeed && b.speedKmh !== null && Number.isFinite(Number(b.speedKmh))) {
+        // 행안부 초정밀버스 GNSS 실제 속도 필드 제공 시 그대로 사용
+        spd = Math.max(0, Math.round(Number(b.speedKmh)));
+        if (movedMeters >= 6) {
+          heading = Math.round(computeBearing(prevGpsLat, prevGpsLng, b.lat, b.lng));
+          lastGpsLat = b.lat;
+          lastGpsLng = b.lng;
+          lastMovedAt = now;
+        } else if (Number.isFinite(b.heading) && b.heading !== 0) {
+          heading = b.heading;
+        }
+      } else if (prev && (movedMeters >= 6 || stopChanged)) {
+        // TAGO GPS 좌표 또는 정류장 순번이 실제로 전진한 경우: 실경과시간 기준 속도·방위각 산출
+        const dtSec = Math.max(2, (now - lastMovedAt) / 1000);
+        const calcKmh = movedMeters >= 6 ? (movedMeters / dtSec) * 3.6 : (prev.speedKmh || 24);
+        const clamped = Math.min(82, Math.max(8, calcKmh));
+        spd =
+          prev.speedKmh !== null && Number.isFinite(prev.speedKmh) && prev.speedKmh > 0
+            ? Math.round(clamped * 0.65 + prev.speedKmh * 0.35)
+            : Math.round(clamped);
+        if (movedMeters >= 6) {
+          heading = Math.round(computeBearing(prevGpsLat, prevGpsLng, b.lat, b.lng));
+        }
+        lastGpsLat = b.lat;
+        lastGpsLng = b.lng;
+        lastMovedAt = now;
+        lastStopOrder = b.stopOrder || lastStopOrder;
+      } else if (b.speedKmh !== null && Number.isFinite(Number(b.speedKmh)) && Number(b.speedKmh) > 0) {
+        // 서버 캐시에서 계산된 유효 속도가 있으면 사용
+        spd = Math.round(Number(b.speedKmh));
+        if (Number.isFinite(b.heading) && b.heading !== 0) heading = b.heading;
+      } else if (prev) {
+        // TAGO GPS 15~30초 미갱신 대기 구간: 45초 미만이면 이전 운행 속도 유지, 45초 이상 완전 정지 시에만 '정차 중'
+        const stationarySec = (now - lastMovedAt) / 1000;
+        if (stationarySec >= 45) {
+          spd = 0;
+        } else {
+          spd = prev.speedKmh; // 숫자(이전 속도) 또는 null(측정 중) 유지
+        }
+      } else {
+        // 최초 수신 샘플: 아직 2번째 GPS가 오지 않아 속도 측정 전 (거짓 '정차' 표시 방지)
+        spd = null;
+        if (nextStop && haversineMeters(b.lat, b.lng, nextStop.lat, nextStop.lng) > 15) {
+          heading = Math.round(computeBearing(b.lat, b.lng, nextStop.lat, nextStop.lng));
+        }
+      }
+
+      const status =
+        spd === null ? '실시간 운행' : spd < 3 ? '정차 중' : '실시간 운행';
       const endLabel = stops.length ? `${stops[stops.length - 1].name} 방면` : route.summary || '실시간 운행';
+      const estSpeedMs = Math.max(5.5, (spd ?? 28) / 3.6);
 
       this.vehicles.set(vid, {
         id: vid,
@@ -335,13 +416,18 @@ export class TransitEngine {
         lng: prev ? prev.lng : b.lng,
         targetLat: b.lat,
         targetLng: b.lng,
+        lastGpsLat,
+        lastGpsLng,
+        lastMovedAt,
+        firstSeenAt,
+        lastStopOrder,
         heading,
         speedKmh: spd,
-        status: spd < 3 ? '정차 중' : '실시간 운행',
+        status,
         prevStopIdx: nearestIdx,
         nextStopIdx: nextIdx,
         nextStopName: b.currentStopName || nextStop?.name || '-',
-        etaSec: Math.max(20, Math.round(distToNext / Math.max(5.5, spd / 3.6))),
+        etaSec: Math.max(20, Math.round(distToNext / estSpeedMs)),
         signalType: b.signalType || sourceLabel,
         isLiveApi: true,
         updatedAt: now,
@@ -371,7 +457,7 @@ export class TransitEngine {
     for (const v of this.vehicles.values()) {
       if (v.isLiveApi) {
         if (Number.isFinite(v.targetLat) && Number.isFinite(v.targetLng)) {
-          const lerp = Math.min(1, dtSec * 2.2);
+          const lerp = Math.min(1, dtSec * 1.6);
           v.lat += (v.targetLat - v.lat) * lerp;
           v.lng += (v.targetLng - v.lng) * lerp;
         }
@@ -384,6 +470,10 @@ export class TransitEngine {
       const geom = this.geometries.get(v.routeId);
       if (!route || !geom || !route.stops?.length) continue;
 
+      if (v.dwellCooldown > 0) {
+        v.dwellCooldown = Math.max(0, v.dwellCooldown - dtSec * this.speedMultiplier);
+      }
+
       if (v.dwellRemaining > 0) {
         v.dwellRemaining = Math.max(0, v.dwellRemaining - dtSec * this.speedMultiplier);
         v.speedKmh = Math.max(0, v.speedKmh - dtSec * 42);
@@ -394,28 +484,35 @@ export class TransitEngine {
       const before = sampleRoutePoint(route, geom, v.dist, v.direction);
       const near = Math.min(1, Math.min(before.distToNext, before.distFromPrev) / 150);
       const wave = 0.86 + 0.18 * Math.sin(wallSec * 0.35 + v.seedPhase);
-      const desired = Math.max(v.mode === 'subway' ? 15 : 10, v.targetCruiseKmh * wave * (0.35 + 0.65 * near));
-      v.speedKmh += Math.sign(desired - v.speedKmh) * Math.min(Math.abs(desired - v.speedKmh), 22 * dtSec);
+      const desired = Math.max(v.mode === 'subway' ? 15 : 12, v.targetCruiseKmh * wave * (0.4 + 0.6 * near));
+      v.speedKmh += Math.sign(desired - v.speedKmh) * Math.min(Math.abs(desired - v.speedKmh), 26 * dtSec);
 
       let nextDist = v.dist + (v.speedKmh / 3.6) * dtSec * 1.75 * this.speedMultiplier * v.direction;
+      const ordered = geom.orderedStops || [];
+      const startLabel = ordered[0]?.stop?.name || route.stops[0].name;
+      const endLabel = ordered[ordered.length - 1]?.stop?.name || route.stops[route.stops.length - 1].name;
+
       if (nextDist >= geom.totalMeters) {
         nextDist = geom.totalMeters - 1;
         v.direction = -1;
-        v.directionLabel = `${route.stops[0].name} 방면`;
-        v.dwellRemaining = 3.2;
+        v.directionLabel = `${startLabel} 방면`;
+        v.dwellRemaining = 2.8;
+        v.dwellCooldown = 6;
         v.speedKmh = 0;
       } else if (nextDist <= 0) {
         nextDist = 1;
         v.direction = 1;
-        v.directionLabel = `${route.stops[route.stops.length - 1].name} 방면`;
-        v.dwellRemaining = 3.2;
+        v.directionLabel = `${endLabel} 방면`;
+        v.dwellRemaining = 2.8;
+        v.dwellCooldown = 6;
         v.speedKmh = 0;
       }
 
       v.dist = nextDist;
       const after = sampleRoutePoint(route, geom, v.dist, v.direction);
-      if (after.nextStopIdx !== before.nextStopIdx && v.dwellRemaining === 0) {
-        v.dwellRemaining = v.mode === 'subway' ? 2.6 : 2.1;
+      if (after.nextStopIdx !== before.nextStopIdx && v.dwellRemaining === 0 && !(v.dwellCooldown > 0)) {
+        v.dwellRemaining = v.mode === 'subway' ? 2.4 : 1.8;
+        v.dwellCooldown = 6;
         v.speedKmh = 0;
         v.status = v.mode === 'subway' ? `${after.prevStop.name}역 정차` : '정류장 정차';
       } else {
@@ -504,7 +601,7 @@ export class TransitEngine {
           color: route.color,
           directionLabel: v.directionLabel,
           plateNo: v.plateNo,
-          speedKmh: Math.round(v.speedKmh),
+          speedKmh: v.speedKmh !== null && Number.isFinite(v.speedKmh) ? Math.round(v.speedKmh) : null,
           lowFloor: v.lowFloor,
           stopsAway,
           etaSec,

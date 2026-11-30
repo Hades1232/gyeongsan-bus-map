@@ -84,7 +84,13 @@ function createVehicleElement(vehicle, showSpeed, onClick) {
       </span>
       <span class="veh-body">
         <span class="veh-badge">${vehicle.routeNo}</span>
-        <span class="veh-speed-chip ${showSpeed ? '' : 'hidden'}">${Math.round(vehicle.speedKmh)}<small>km/h</small></span>
+        <span class="veh-speed-chip ${showSpeed ? '' : 'hidden'}">${
+          vehicle.speedKmh === null || !Number.isFinite(vehicle.speedKmh)
+            ? '운행'
+            : Math.round(vehicle.speedKmh) < 2
+              ? '정차'
+              : `${Math.round(vehicle.speedKmh)}<small>km/h</small>`
+        }</span>
       </span>
     `;
   }
@@ -104,9 +110,10 @@ function createVehicleElement(vehicle, showSpeed, onClick) {
 
 function updateVehicleDom(entry, vehicle, selectedId, showSpeed, isPinned) {
   const isSelected = vehicle.id === selectedId;
+  const hasSpeed = vehicle.speedKmh !== null && Number.isFinite(vehicle.speedKmh);
   entry.root.classList.toggle('is-selected', isSelected);
   entry.root.classList.toggle('is-pinned', isPinned);
-  entry.root.classList.toggle('is-stopped', vehicle.speedKmh < 3);
+  entry.root.classList.toggle('is-stopped', hasSpeed && vehicle.speedKmh < 3);
 
   if (entry.rotEl) {
     entry.rotEl.style.transform = `rotate(${Math.round(vehicle.heading)}deg)`;
@@ -114,12 +121,20 @@ function updateVehicleDom(entry, vehicle, selectedId, showSpeed, isPinned) {
 
   if (entry.speedEl) {
     entry.speedEl.classList.toggle('hidden', !showSpeed);
-    const spd = Math.round(vehicle.speedKmh);
-    const nextText = entry.isSubway ? `${spd}` : spd < 2 ? '정차' : `${spd}`;
+    const spd = hasSpeed ? Math.round(vehicle.speedKmh) : null;
+    const nextText = entry.isSubway
+      ? `${spd ?? 0}`
+      : spd === null
+        ? '운행'
+        : spd < 2
+          ? '정차'
+          : `${spd}`;
     if (entry.lastSpeedText !== nextText) {
       entry.lastSpeedText = nextText;
       if (entry.isSubway) {
         entry.speedEl.textContent = nextText;
+      } else if (spd === null) {
+        entry.speedEl.textContent = '운행';
       } else {
         entry.speedEl.innerHTML = spd < 2 ? '정차' : `${spd}<small>km/h</small>`;
       }

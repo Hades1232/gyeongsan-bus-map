@@ -1076,7 +1076,11 @@ function renderStopSheet() {
                   <span class="arr-eta ${a.etaSec <= 120 ? 'is-soon' : ''}">${formatEta(a.etaSec)}</span>
                 </div>
                 <div class="arr-line2">
-                  <span>TAGO 실시간${a.lowFloor ? ' · 저상' : ''}${liveVeh ? ` · ${Math.round(liveVeh.speedKmh)}km/h` : ''}</span>
+                  <span>TAGO 실시간${a.lowFloor ? ' · 저상' : ''}${
+                    liveVeh && liveVeh.speedKmh !== null && Number.isFinite(liveVeh.speedKmh)
+                      ? ` · ${Math.round(liveVeh.speedKmh)}km/h`
+                      : ''
+                  }</span>
                   <span>${a.stopsAway <= 1 ? '전 정류장 출발' : `${a.stopsAway}정거장 전`}</span>
                 </div>
               </div>
@@ -1110,6 +1114,8 @@ function renderStopSheet() {
     .slice(0, 10)
     .map((a) => {
       const pinned = state.pinnedRouteIds.has(a.routeId);
+      const speedLabel =
+        a.speedKmh !== null && Number.isFinite(a.speedKmh) ? `${a.speedKmh}km/h` : '실시간 운행';
       return `
         <div class="arr-row">
           <button class="arr-main" type="button" data-locate-veh="${a.vehicleId}">
@@ -1120,7 +1126,7 @@ function renderStopSheet() {
                 <span class="arr-eta ${a.etaSec <= 120 ? 'is-soon' : ''}">${formatEta(a.etaSec)}</span>
               </div>
               <div class="arr-line2">
-                <span>${a.speedKmh}km/h${a.lowFloor ? ' · 저상' : ''}</span>
+                <span>${speedLabel}${a.lowFloor ? ' · 저상' : ''}</span>
                 <span>${a.stopsAway <= 1 ? '전 정류장 출발' : `${a.stopsAway}정거장 전`}</span>
               </div>
             </div>
@@ -1173,12 +1179,13 @@ function renderVehicleHud() {
   dom.hudPlate.textContent = v.plateNo;
   dom.hudDir.textContent = `${v.directionLabel} · ${v.status}`;
 
-  const spd = Math.round(v.speedKmh);
-  dom.hudSpeed.textContent = String(spd);
+  const hasSpeed = v.speedKmh !== null && Number.isFinite(v.speedKmh);
+  const spd = hasSpeed ? Math.round(v.speedKmh) : null;
+  dom.hudSpeed.textContent = spd === null ? '--' : String(spd);
   dom.hudHeading.textContent = `${bearingToKorean(v.heading)} ${Math.round(v.heading)}°`;
-  const pct = Math.min(100, Math.round((spd / (v.mode === 'subway' ? 100 : 75)) * 100));
+  const pct = spd === null ? 35 : Math.min(100, Math.round((spd / (v.mode === 'subway' ? 100 : 75)) * 100));
   dom.hudSpeedBar.style.width = `${pct}%`;
-  dom.hudSpeedBar.style.background = spd < 4 ? '#f59e0b' : '#38bdf8';
+  dom.hudSpeedBar.style.background = spd !== null && spd < 4 ? '#f59e0b' : '#38bdf8';
   dom.hudNextStop.textContent = v.nextStopName || '-';
   dom.hudEta.textContent = formatEta(v.etaSec);
 
