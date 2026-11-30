@@ -6,6 +6,7 @@ import {
   SUBWAY_LINES,
   UNIQUE_SUBWAY_STATIONS,
 } from './data.js';
+import { createBoardController } from './boardUi.js';
 import { createMapEngine } from './mapEngine.js';
 import { TransitEngine, bearingToKorean, formatEta, haversineMeters } from './transitEngine.js';
 
@@ -103,6 +104,8 @@ function loadPinnedRoutes() {
 }
 
 const state = {
+  activeView: 'board', // 'board' | 'map'
+  mapInitialized: false,
   serverConfig: null,
   mapEngine: null,
   mapEngineType: 'leaflet',
@@ -151,6 +154,13 @@ for (const r of dynamicBusRoutes.values()) {
 }
 
 const dom = {
+  viewBoardBtn: document.getElementById('view-board-btn'),
+  viewMapBtn: document.getElementById('view-map-btn'),
+  boardView: document.getElementById('board-view'),
+  mapView: document.getElementById('map-view'),
+  boardRefreshBtn: document.getElementById('board-refresh-btn'),
+  addStopToBoardBtn: document.getElementById('add-stop-to-board-btn'),
+
   mapStage: document.getElementById('map-stage'),
   searchInput: document.getElementById('search-input'),
   searchClearBtn: document.getElementById('search-clear-btn'),
@@ -266,15 +276,17 @@ function updateStatusPill() {
   const liveReady = hasAnyDataKey();
   dom.apiStatusDot.classList.toggle('is-live', (isKakao || liveReady) && !state.quotaExceeded);
   if (state.quotaExceeded) {
-    dom.apiStatusText.textContent = 'API 한도 초과';
+    dom.apiStatusText.textContent = '한도 초과';
+  } else if (state.activeView === 'board') {
+    dom.apiStatusText.textContent = liveReady ? 'TAGO 연동' : 'API 설정';
   } else if (isKakao && state.liveApiActive) {
     dom.apiStatusText.textContent = `카카오맵 · ${state.liveApiSource || '실시간'}`;
   } else if (isKakao && state.liveBusStops.size > 0) {
-    dom.apiStatusText.textContent = '카카오맵 · TAGO 연동';
+    dom.apiStatusText.textContent = '카카오맵 · TAGO';
   } else if (isKakao) {
-    dom.apiStatusText.textContent = liveReady ? '카카오맵 · API 연결' : '카카오맵 · 시뮬';
+    dom.apiStatusText.textContent = liveReady ? '카카오맵 · 연결' : '카카오맵';
   } else {
-    dom.apiStatusText.textContent = liveReady ? '데모지도 · API 연결' : 'API 설정';
+    dom.apiStatusText.textContent = liveReady ? '지도 · TAGO' : 'API 설정';
   }
 }
 
@@ -778,10 +790,11 @@ async function initMap() {
         },
         onViewportChange: (vp) => {
           state.viewport = vp;
+          if (state.activeView !== 'map') return;
           syncStaticMapLayers();
           clearTimeout(viewportDebounceTimer);
           viewportDebounceTimer = setTimeout(() => {
-            loadNearbyTagoStopsForViewport(vp);
+            if (state.activeView === 'map') loadNearbyTagoStopsForViewport(vp);
           }, 240);
         },
       },
@@ -861,7 +874,7 @@ function formatLiveSourceLabel(src) {
 }
 
 async function pollLiveBusesForRoutes() {
-  if (!hasAnyDataKey() || document.hidden || livePollInFlight) return;
+  if (!hasAnyDataKey() || document.hidden || livePollInFlight || state.activeView !== 'map') return;
   const targetRouteIds = new Set([...state.pinnedRouteIds, ...state.activeStopRouteIds]);
   if (state.focusedRouteId) targetRouteIds.add(state.focusedRouteId);
   if (targetRouteIds.size === 0) return;
@@ -1016,7 +1029,7 @@ async function pollLiveBusesForRoutes() {
 function scheduleLivePolling({ immediate = true } = {}) {
   clearInterval(livePollTimer);
   livePollTimer = null;
-  if (!hasAnyDataKey() || document.hidden) return;
+  if (!hasAnyDataKey() || document.hidden || state.activeView !== 'map') return;
   if (immediate) pollLiveBusesForRoutes();
   livePollTimer = setInterval(pollLiveBusesForRoutes, state.pollIntervalMs || POLL_MS_TAGO);
 }
@@ -1335,18 +1348,30 @@ function renderStopSheet() {
     return;
   }
 
-  // 2) 지하철역 또는 데모 정류장 도착 목록
+  // 2) 비실시간(프리셋) 버스 정류장이 선택된 경우 가짜 도착정보 대신 안내 표시
+  if (s.kind === 'bus') {
+    state.activeStopVehicleIds.clear();
+    state.activeStopRouteIds.clear();
+    dom.stopSub.textContent = hasAnyDataKey()
+      ? '지도를 확대해 실제 TAGO 정류장(B)을 선택해 주세요'
+      : '상단 설정에서 공공 API 키를 연결하면 실시간 도착정보가 표시됩니다';
+    dom.stopArrivalList.innerHTML = `<div style="padding:22px;text-align:center;color:#64748b;font-size:12.5px">${
+      state.quotaExceeded
+        ? '공공 API 일일 호출 한도를 초과해 도착 정보를 불러올 수 없습니다.'
+        : '가짜 시뮬레이션 버스는 표시하지 않습니다. 지도를 확대해 실제 TAGO 정류장 핀을 눌러 주세요.'
+    }</div>`;
+    return;
+  }
+
+  // 3) 지하철역 양방향 시각표 도착 목록
   const arrivals = state.transit.getArrivalsForTarget(s);
   state.activeStopVehicleIds = new Set(arrivals.map((a) => a.vehicleId));
   state.activeStopRouteIds = new Set(arrivals.map((a) => a.routeId));
 
-  dom.stopSub.textContent =
-    s.kind === 'bus'
-      ? `${s.nodeNo ? `정류소 ${s.nodeNo} · ` : ''}도착 예정 ${arrivals.length}대 위치가 지도에 표시 중`
-      : `양방향 접근 열차 ${arrivals.length}대 · 시각표 기반`;
+  dom.stopSub.textContent = `양방향 접근 열차 ${arrivals.length}대 · 시각표 기반`;
 
   if (arrivals.length === 0) {
-    dom.stopArrivalList.innerHTML = `<div style="padding:22px;text-align:center;color:#64748b;font-size:12.5px">현재 접근 중인 차량이 없습니다.</div>`;
+    dom.stopArrivalList.innerHTML = `<div style="padding:22px;text-align:center;color:#64748b;font-size:12.5px">현재 접근 중인 열차가 없습니다.</div>`;
     return;
   }
 
@@ -1922,6 +1947,15 @@ function wireEvents() {
     dom.toggleSpeedBtn.classList.toggle('is-active', state.showSpeed);
   });
 
+  // View Switcher (출발 보드 <-> 지도)
+  dom.viewBoardBtn?.addEventListener('click', () => switchView('board'));
+  dom.viewMapBtn?.addEventListener('click', () => switchView('map'));
+  dom.addStopToBoardBtn?.addEventListener('click', () => {
+    if (state.selectedStop && boardCtrl) {
+      boardCtrl.addStopFromMap(state.selectedStop);
+    }
+  });
+
   // Settings Modal
   dom.apiStatusBtn.addEventListener('click', () => {
     dom.inputKakaoKey.value = localStorage.getItem(STORAGE_KEYS.kakaoKey) || '';
@@ -1953,8 +1987,12 @@ function wireEvents() {
     state.liveBusStops.clear();
     state.fetchedStopCells.clear();
     state.nearbyStopsAttempted = false;
-    await initMap();
-    scheduleLivePolling();
+    updateStatusPill();
+    boardCtrl?.onApiConfigChanged();
+    if (state.mapInitialized) {
+      await initMap();
+      if (state.activeView === 'map') scheduleLivePolling();
+    }
     if (!state.lastFallbackReason) {
       showToast('설정이 적용되었습니다.');
     }
@@ -1974,12 +2012,101 @@ function wireEvents() {
     state.liveBusStops.clear();
     state.fetchedStopCells.clear();
     state.nearbyStopsAttempted = false;
-    await initMap();
-    showToast('데모 모드로 복귀했습니다.');
+    updateStatusPill();
+    boardCtrl?.onApiConfigChanged();
+    if (state.mapInitialized) {
+      await initMap();
+    }
+    showToast('입력한 API 키를 초기화했습니다.');
   });
 }
 
+/* ==================== View Switching (Commute Board <-> Map) ==================== */
+
+let boardCtrl = null;
+
+async function switchView(nextView) {
+  const target = nextView === 'map' ? 'map' : 'board';
+  const changed = state.activeView !== target;
+  state.activeView = target;
+
+  const isBoard = target === 'board';
+  dom.boardView?.classList.toggle('hidden', !isBoard);
+  dom.mapView?.classList.toggle('hidden', isBoard);
+  dom.boardRefreshBtn?.classList.toggle('hidden', !isBoard);
+  dom.viewBoardBtn?.classList.toggle('is-active', isBoard);
+  dom.viewMapBtn?.classList.toggle('is-active', !isBoard);
+  dom.viewBoardBtn?.setAttribute('aria-selected', String(isBoard));
+  dom.viewMapBtn?.setAttribute('aria-selected', String(!isBoard));
+
+  if (isBoard) {
+    clearInterval(livePollTimer);
+    livePollTimer = null;
+    clearInterval(arrivalRefreshTimer);
+    arrivalRefreshTimer = null;
+    boardCtrl?.start();
+  } else {
+    boardCtrl?.pause();
+    if (!state.mapInitialized) {
+      state.mapInitialized = true;
+      await initMap();
+      for (const rid of state.pinnedRouteIds) {
+        const r = findRouteById(rid);
+        if (r?.mode === 'bus') ensureBusRouteGeometry(r);
+      }
+    } else if (changed) {
+      requestAnimationFrame(() => {
+        state.mapEngine?.relayout?.();
+        syncStaticMapLayers();
+      });
+    }
+    if (hasAnyDataKey()) {
+      scheduleLivePolling({ immediate: state.pinnedRouteIds.size > 0 || state.activeStopRouteIds.size > 0 });
+    }
+  }
+  updateStatusPill();
+}
+
+async function jumpToMapFromBoard(target) {
+  if (!target) return;
+  await switchView('map');
+
+  if (target.kind === 'subway') {
+    const clean = String(target.stationName || target.name || '').replace(/역$/, '').trim();
+    const st = state.subwayStations.find((x) => x.name === clean);
+    if (st) {
+      selectStopOrStation(st);
+      if (target.vehicleId && state.transit.getVehicleById(target.vehicleId)) {
+        state.activeStopVehicleIds.add(target.vehicleId);
+      }
+      return;
+    }
+  }
+
+  if (target.kind === 'bus' && target.nodeId) {
+    const stopObj = state.liveBusStops.get(target.nodeId) || {
+      id: target.nodeId,
+      name: target.name || '버스 정류장',
+      nodeNo: target.nodeNo || '',
+      cityCode: String(target.cityCode || '37100'),
+      lat: target.lat,
+      lng: target.lng,
+      kind: 'bus',
+      isRealTago: true,
+    };
+    state.liveBusStops.set(stopObj.id, stopObj);
+    syncStaticMapLayers();
+    selectStopOrStation(stopObj);
+    return;
+  }
+
+  if (Number.isFinite(target.lat) && Number.isFinite(target.lng)) {
+    state.mapEngine?.panTo(target.lat, target.lng, 15);
+  }
+}
+
 function handleVisibilityChange() {
+  boardCtrl?.onVisibilityChange(document.hidden);
   if (document.hidden) {
     clearInterval(livePollTimer);
     livePollTimer = null;
@@ -1987,8 +2114,8 @@ function handleVisibilityChange() {
     arrivalRefreshTimer = null;
     return;
   }
-  // 탭이 다시 활성화되면 필요한 경우 즉시 갱신 후 타이머 재개
-  if (hasAnyDataKey()) {
+  // 탭이 다시 활성화되면 지도 모드일 때만 지도 폴링 재개
+  if (state.activeView === 'map' && hasAnyDataKey()) {
     const stalePoll = Date.now() - lastLivePollAt > 5000;
     scheduleLivePolling({ immediate: stalePoll });
     if (state.selectedStop?.kind === 'bus' && state.selectedStop.isRealTago) {
@@ -2002,7 +2129,7 @@ function handleVisibilityChange() {
 function loop(now) {
   state.transit.tick(now);
 
-  if (state.mapEngine) {
+  if (state.activeView === 'map' && state.mapEngine) {
     state.mapEngine.syncVehicles(getVisibleVehicles(), {
       selectedVehicleId: state.selectedVehicleId,
       pinnedIds: state.pinnedRouteIds,
@@ -2017,16 +2144,20 @@ function loop(now) {
 
   if (now - lastUiTs >= 950) {
     lastUiTs = now;
-    if (state.selectedStop) {
-      const isLoadingLive =
-        state.selectedStop.isRealTago &&
-        state.liveStopArrivals?.stopId === state.selectedStop.id &&
-        state.liveStopArrivals.loading;
-      if (!isLoadingLive) {
-        renderStopSheet();
+    if (state.activeView === 'board') {
+      boardCtrl?.onTick();
+    } else {
+      if (state.selectedStop) {
+        const isLoadingLive =
+          state.selectedStop.isRealTago &&
+          state.liveStopArrivals?.stopId === state.selectedStop.id &&
+          state.liveStopArrivals.loading;
+        if (!isLoadingLive) {
+          renderStopSheet();
+        }
       }
+      if (state.selectedVehicleId) renderVehicleHud();
     }
-    if (state.selectedVehicleId) renderVehicleHud();
   }
 
   requestAnimationFrame(loop);
@@ -2048,15 +2179,31 @@ async function boot() {
     state.serverConfig = { hasKakaoKey: false, hasDataKey: false };
   }
 
-  await initMap();
-  loadRealMetroGeometry();
-  scheduleLivePolling();
+  boardCtrl = createBoardController({
+    getTransitEngine: () => state.transit,
+    getSubwayStations: () => state.subwayStations,
+    hasAnyDataKey,
+    buildApiHeaders,
+    showToast,
+    onJumpToMap: (target) => jumpToMapFromBoard(target),
+    onOpenSettings: () => dom.apiStatusBtn.click(),
+    onQuotaDetected: () => {
+      state.quotaExceeded = true;
+      updateStatusPill();
+    },
+    onLiveSuccess: () => {
+      state.liveApiActive = true;
+      state.liveApiSource = 'TAGO 실시간';
+      state.quotaExceeded = false;
+      updateStatusPill();
+    },
+  });
+  boardCtrl.init();
+  updateStatusPill();
 
-  // 기존 고정된 버스 노선들의 실제 도로 경로를 초기 로드
-  for (const rid of state.pinnedRouteIds) {
-    const r = findRouteById(rid);
-    if (r?.mode === 'bus') ensureBusRouteGeometry(r);
-  }
+  // 기본 화면은 출발 보드 (지도는 탭 전환 시 지연 초기화해 API 트래픽·초기 로딩 최적화)
+  boardCtrl.start();
+  loadRealMetroGeometry();
 
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.register('/sw.js').catch(() => {});

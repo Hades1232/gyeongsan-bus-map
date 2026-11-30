@@ -5,12 +5,6 @@
   "cleanUrls": true,
   "headers": [
     {
-      "source": "/api/buses/(live|arrivals|routes|nearby-stops|stop-search)",
-      "headers": [
-        { "key": "Cache-Control", "value": "no-store" }
-      ]
-    },
-    {
       "source": "/api/(config|health)",
       "headers": [
         { "key": "Cache-Control", "value": "no-store" }

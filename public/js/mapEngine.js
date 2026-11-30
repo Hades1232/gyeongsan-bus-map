@@ -317,6 +317,12 @@ class KakaoMapAdapter {
     if (this.map) this.map.setLevel(Math.min(12, this.map.getLevel() + 1), { animate: true });
   }
 
+  relayout() {
+    if (this.map && typeof this.map.relayout === 'function') {
+      this.map.relayout();
+    }
+  }
+
   renderSubwayAndActiveRoutes({ subwayLines, busRoutes, pinnedIds, focusedId, activeStopRouteIds }) {
     this.polylines.forEach((p) => p.setMap(null));
     this.polylines = [];
@@ -596,6 +602,10 @@ class LeafletMapAdapter {
 
   zoomOut() {
     this.map?.zoomOut();
+  }
+
+  relayout() {
+    this.map?.invalidateSize();
   }
 
   renderSubwayAndActiveRoutes({ subwayLines, busRoutes, pinnedIds, focusedId, activeStopRouteIds }) {

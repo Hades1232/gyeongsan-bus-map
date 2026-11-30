@@ -1,4 +1,4 @@
-const CACHE_NAME = 'daegu-transit-live-v7';
+const CACHE_NAME = 'daegu-transit-live-v8';
 
 self.addEventListener('install', () => {
   self.skipWaiting();

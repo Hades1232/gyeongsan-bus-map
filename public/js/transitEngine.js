@@ -575,47 +575,7 @@ export class TransitEngine {
         }
         return;
       }
-
-      for (let i = 0; i < count; i++) {
-        const direction = i % 2 === 0 ? 1 : -1;
-        const fraction = ((i + 0.25 + (rIdx % 3) * 0.07) / count) % 1;
-        const dist = fraction * geom.totalMeters;
-        const sample = sampleRoutePoint(route, geom, dist, direction);
-        const plateNo = `${isDaeguBus ? '대구70자' : '경북70자'} ${1400 + ((rIdx * 421 + i * 733) % 8400)}`;
-        const id = `sim-${route.id}-${i + 1}`;
-
-        this.vehicles.set(id, {
-          id,
-          mode: route.mode,
-          routeId: route.id,
-          routeNo: route.routeNo,
-          routeName: route.name,
-          city: route.city || 'daegu',
-          color: route.color,
-          plateNo,
-          lowFloor: i % 3 !== 2,
-          direction,
-          directionLabel: direction === 1 ? `${endName} 방면` : `${startName} 방면`,
-          dist,
-          lat: sample.lat,
-          lng: sample.lng,
-          heading: sample.heading,
-          speedKmh: Math.round(route.cruiseKmh * (0.72 + (i % 3) * 0.1)),
-          targetCruiseKmh: route.cruiseKmh,
-          dwellRemaining: 0,
-          dwellStationName: '',
-          dwellCooldown: 0,
-          status: '운행중',
-          prevStopIdx: sample.prevStopIdx,
-          nextStopIdx: sample.nextStopIdx,
-          nextStopName: sample.nextStop.name,
-          etaSec: Math.max(15, Math.round(sample.distToNext / (route.cruiseKmh / 3.6))),
-          signalType: 'GNSS 초정밀 (시뮬)',
-          isLiveApi: false,
-          seedPhase: rIdx * 1.4 + i * 2.2,
-          updatedAt: Date.now(),
-        });
-      }
+      // 버스는 가짜 시뮬레이션 차량을 생성하지 않고 실제 TAGO/BIS 수신 차량만 표시
     });
   }
 
