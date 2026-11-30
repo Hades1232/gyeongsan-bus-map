@@ -180,8 +180,8 @@ function getBusDrawablePaths(route, isKakao) {
   if (Array.isArray(route.roadPaths) && route.roadPaths.length > 0) {
     return { paths: route.roadPaths, isAccurate: true };
   }
-  // TAGO 실제 전체 정류소(20개 이상)는 밀도가 높아 도로 형태를 꽤 따름
-  if (route.isRealTagoStops && Array.isArray(route.stops) && route.stops.length >= 16) {
+  // TAGO 실제 전체 정류소는 밀도가 높아 OSRM 일시 제한 시에도 도로 형태를 따름
+  if (route.isRealTagoStops && Array.isArray(route.stops) && route.stops.length >= 6) {
     return { paths: [route.stops], isAccurate: true };
   }
   // 카카오맵에서는 부정확한 6~15개 직선 폴리라인을 도로/건물 위로 긋지 않음

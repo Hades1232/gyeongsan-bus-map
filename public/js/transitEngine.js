@@ -32,19 +32,32 @@ export function formatEta(seconds) {
   return `${Math.max(1, Math.round(seconds / 60))}분 후`;
 }
 
-/**
- * 실제 곡선 선로/도로 폴리라인(trackPoints)이 있으면 그 위를 따라 기하 구조를 생성하고,
- * 각 정류장/역을 선로 상의 누적 거리(stopDists)에 매핑한다.
- */
-function buildRouteGeometry(route) {
-  const pts =
-    Array.isArray(route.trackPoints) && route.trackPoints.length >= 2
-      ? route.trackPoints
-      : route.stops || [];
+function angleDiffDeg(fromDeg, toDeg) {
+  return ((((toDeg - fromDeg) % 360) + 540) % 360) - 180;
+}
 
+function lerpAngleDeg(fromDeg, toDeg, t) {
+  return (fromDeg + angleDiffDeg(fromDeg, toDeg) * t + 360) % 360;
+}
+
+function moveLatLngByMeters(lat, lng, bearingDeg, meters) {
+  if (!meters || meters <= 0) return { lat, lng };
+  const rad = bearingDeg * DEG2RAD;
+  const dNorth = Math.cos(rad) * meters;
+  const dEast = Math.sin(rad) * meters;
+  const cosLat = Math.max(0.2, Math.cos(lat * DEG2RAD));
+  return {
+    lat: lat + dNorth / 110540,
+    lng: lng + dEast / (111320 * cosLat),
+  };
+}
+
+function buildSegmentsFromPoints(pts) {
   const segments = [];
   let totalMeters = 0;
-
+  if (!Array.isArray(pts) || pts.length < 2) {
+    return { segments, totalMeters: 1 };
+  }
   for (let i = 0; i < pts.length - 1; i++) {
     const a = pts[i];
     const b = pts[i + 1];
@@ -61,6 +74,117 @@ function buildRouteGeometry(route) {
     });
     totalMeters += len;
   }
+  return { segments, totalMeters: Math.max(1, totalMeters) };
+}
+
+function projectPointOntoTrack(track, lat, lng, { hintDist = null, headingDeg = null, maxPerpMeters = 70 } = {}) {
+  const segs = track?.segments;
+  if (!segs || segs.length === 0) return null;
+
+  const cosLat = Math.max(0.2, Math.cos(lat * DEG2RAD));
+  const mx = 111320 * cosLat;
+  const my = 110540;
+  const px = lng * mx;
+  const py = lat * my;
+
+  let best = null;
+  let bestScore = Infinity;
+
+  for (let i = 0; i < segs.length; i++) {
+    const seg = segs[i];
+    const ax = seg.a.lng * mx;
+    const ay = seg.a.lat * my;
+    const bx = seg.b.lng * mx;
+    const by = seg.b.lat * my;
+    const dx = bx - ax;
+    const dy = by - ay;
+    const lenSq = dx * dx + dy * dy;
+    const t = lenSq < 1e-6 ? 0 : Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / lenSq));
+    const projX = ax + t * dx;
+    const projY = ay + t * dy;
+    const perpMeters = Math.hypot(px - projX, py - projY);
+    if (perpMeters > maxPerpMeters) continue;
+
+    const dist = seg.startDist + t * seg.length;
+    let score = perpMeters;
+
+    // 진행 방향과 일치하는 선분 선호 (왕복 겹침 도로에서 역방향 오매칭 방지)
+    let dir = 1;
+    if (headingDeg !== null && Number.isFinite(headingDeg)) {
+      const diffFwd = Math.abs(angleDiffDeg(headingDeg, seg.bearingFwd));
+      const diffRev = Math.abs(angleDiffDeg(headingDeg, seg.bearingRev));
+      if (diffRev < diffFwd) {
+        dir = -1;
+        score += Math.min(28, diffRev * 0.25);
+      } else {
+        dir = 1;
+        score += Math.min(28, diffFwd * 0.25);
+      }
+    }
+
+    if (hintDist !== null && Number.isFinite(hintDist)) {
+      const distDelta = Math.abs(dist - hintDist);
+      if (distDelta > 600) {
+        score += Math.min(45, (distDelta - 600) * 0.03);
+      }
+    }
+
+    if (score < bestScore) {
+      bestScore = score;
+      best = {
+        lat: seg.a.lat + (seg.b.lat - seg.a.lat) * t,
+        lng: seg.a.lng + (seg.b.lng - seg.a.lng) * t,
+        dist,
+        perpMeters,
+        dir,
+        bearingFwd: seg.bearingFwd,
+        bearingRev: seg.bearingRev,
+        totalMeters: track.totalMeters,
+      };
+    }
+  }
+
+  return best;
+}
+
+function sampleTrackAtDist(track, distMeters, travelDir = 1) {
+  const segs = track?.segments;
+  if (!segs || !segs.length) return null;
+  const clamped = Math.max(0, Math.min(track.totalMeters - 0.01, distMeters));
+
+  let lo = 0;
+  let hi = segs.length - 1;
+  let seg = segs[hi];
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const s = segs[mid];
+    if (clamped < s.startDist) hi = mid - 1;
+    else if (clamped > s.endDist) lo = mid + 1;
+    else {
+      seg = s;
+      break;
+    }
+  }
+
+  const ratio = Math.max(0, Math.min(1, (clamped - seg.startDist) / Math.max(0.01, seg.length)));
+  return {
+    lat: seg.a.lat + (seg.b.lat - seg.a.lat) * ratio,
+    lng: seg.a.lng + (seg.b.lng - seg.a.lng) * ratio,
+    heading: travelDir >= 0 ? seg.bearingFwd : seg.bearingRev,
+  };
+}
+
+/**
+ * 실제 곡선 선로/도로 폴리라인(trackPoints)이 있으면 그 위를 따라 기하 구조를 생성하고,
+ * 각 정류장/역을 선로 상의 누적 거리(stopDists)에 매핑한다.
+ */
+function buildRouteGeometry(route) {
+  const pts =
+    Array.isArray(route.trackPoints) && route.trackPoints.length >= 2
+      ? route.trackPoints
+      : route.stops || [];
+
+  const { segments, totalMeters } = buildSegmentsFromPoints(pts);
 
   // 양방향(updown 0/1) 정류장이 섞여 있으면 단일 트랙 방향(updown=0 우선)만 투영해 단조 증가 보장
   const rawStops = route.stops || [];
@@ -102,7 +226,7 @@ function buildRouteGeometry(route) {
     }
   }
 
-  return { segments, totalMeters: Math.max(1, totalMeters), stopDists, orderedStops };
+  return { segments, totalMeters, stopDists, orderedStops };
 }
 
 function sampleRoutePoint(route, geom, distMeters, direction) {
@@ -193,6 +317,7 @@ export class TransitEngine {
   constructor() {
     this.routes = new Map();
     this.geometries = new Map();
+    this.routeTrackGeoms = new Map(); // routeId -> Array<{ segments, totalMeters }> (상/하행 OSRM 도로 폴리라인)
     this.vehicles = new Map();
     this.liveOverrideRoutes = new Map();
     this.lastTickTs = performance.now();
@@ -201,15 +326,60 @@ export class TransitEngine {
     for (const route of ALL_ROUTES) {
       this.routes.set(route.id, route);
       this.geometries.set(route.id, buildRouteGeometry(route));
+      this._rebuildTrackGeoms(route);
     }
     this._seedSimulatedVehicles();
+  }
+
+  _rebuildTrackGeoms(route) {
+    if (!route?.id) return;
+    const rawPaths =
+      Array.isArray(route.roadPaths) && route.roadPaths.length > 0
+        ? route.roadPaths
+        : Array.isArray(route.trackPaths) && route.trackPaths.length > 0
+          ? route.trackPaths
+          : Array.isArray(route.trackPoints) && route.trackPoints.length >= 2
+            ? [route.trackPoints]
+            : [];
+    const built = rawPaths
+      .filter((p) => Array.isArray(p) && p.length >= 2)
+      .map((p) => buildSegmentsFromPoints(p))
+      .filter((t) => t.segments.length > 0);
+    if (built.length > 0) {
+      this.routeTrackGeoms.set(route.id, built);
+    }
+  }
+
+  _projectOntoBestTrack(routeId, lat, lng, { preferredTrackIdx = null, hintDist = null, headingDeg = null } = {}) {
+    const tracks = this.routeTrackGeoms.get(routeId);
+    if (!tracks || tracks.length === 0) return null;
+
+    let best = null;
+    let bestScore = Infinity;
+
+    for (let idx = 0; idx < tracks.length; idx++) {
+      const proj = projectPointOntoTrack(tracks[idx], lat, lng, {
+        hintDist: idx === preferredTrackIdx ? hintDist : null,
+        headingDeg,
+        maxPerpMeters: 68,
+      });
+      if (!proj) continue;
+      let score = proj.perpMeters;
+      if (preferredTrackIdx !== null && idx === preferredTrackIdx) score -= 6;
+      if (score < bestScore) {
+        bestScore = score;
+        best = { ...proj, trackIdx: idx };
+      }
+    }
+    return best;
   }
 
   registerDynamicRoute(route) {
     if (!route?.id) return;
     this.routes.set(route.id, route);
-    if (route.stops?.length >= 2 || route.trackPoints?.length >= 2) {
+    if (route.stops?.length >= 2 || route.trackPoints?.length >= 2 || route.roadPaths?.length > 0) {
       this.geometries.set(route.id, buildRouteGeometry(route));
+      this._rebuildTrackGeoms(route);
     }
   }
 
@@ -217,11 +387,14 @@ export class TransitEngine {
    * 실제 OSM 곡선 선로 또는 OSRM 도로 스냅 경로가 도착하면 지오메트리를 교체하고
    * 시뮬레이션 차량을 즉시 실제 선로/도로 위로 재배치한다.
    */
-  updateRouteGeometry(routeId, { stops = null, trackPoints = null } = {}) {
+  updateRouteGeometry(routeId, { stops = null, trackPoints = null, roadPaths = null } = {}) {
     const route = this.routes.get(routeId);
     if (!route) return;
     if (Array.isArray(stops) && stops.length >= 2) {
       route.stops = stops;
+    }
+    if (Array.isArray(roadPaths) && roadPaths.length > 0) {
+      route.roadPaths = roadPaths;
     }
     if (Array.isArray(trackPoints) && trackPoints.length >= 2) {
       route.trackPoints = trackPoints;
@@ -229,13 +402,36 @@ export class TransitEngine {
     const prevGeom = this.geometries.get(routeId);
     const nextGeom = buildRouteGeometry(route);
     this.geometries.set(routeId, nextGeom);
+    this._rebuildTrackGeoms(route);
 
     const prevTotal = prevGeom?.totalMeters || 1;
     const startName = route.stops?.[0]?.name || '';
     const endName = route.stops?.[route.stops.length - 1]?.name || '';
 
     for (const v of this.vehicles.values()) {
-      if (v.routeId !== routeId || v.isLiveApi) continue;
+      if (v.routeId !== routeId) continue;
+      if (v.isLiveApi) {
+        // 실시간 버스도 도로 폴리라인이 뒤늦게 로드되면 즉시 도로에 투영해 곡선 주행 활성화
+        const curProj = this._projectOntoBestTrack(routeId, v.lat, v.lng, { headingDeg: v.heading });
+        const tgtProj = this._projectOntoBestTrack(routeId, v.targetLat ?? v.lat, v.targetLng ?? v.lng, {
+          preferredTrackIdx: curProj?.trackIdx ?? null,
+          hintDist: curProj?.dist ?? null,
+          headingDeg: v.heading,
+        });
+        if (curProj && tgtProj && curProj.trackIdx === tgtProj.trackIdx) {
+          v.trackIdx = curProj.trackIdx;
+          v.roadDist = curProj.dist;
+          v.targetRoadDist = tgtProj.dist;
+          const deltaRoad = tgtProj.dist - curProj.dist;
+          if (!v.anchorReached && Math.abs(deltaRoad) >= 4) {
+            v.roadDir = deltaRoad >= 0 ? 1 : -1;
+          } else {
+            v.roadDir = curProj.dir || tgtProj.dir || v.roadDir || 1;
+          }
+        }
+        continue;
+      }
+
       const ratio = Math.max(0.02, Math.min(0.98, v.dist / prevTotal));
       v.dist = ratio * nextGeom.totalMeters;
       const sample = sampleRoutePoint(route, nextGeom, v.dist, v.direction);
@@ -291,6 +487,7 @@ export class TransitEngine {
           speedKmh: Math.round(route.cruiseKmh * (0.72 + (i % 3) * 0.1)),
           targetCruiseKmh: route.cruiseKmh,
           dwellRemaining: 0,
+          dwellCooldown: 0,
           status: '운행중',
           prevStopIdx: sample.prevStopIdx,
           nextStopIdx: sample.nextStopIdx,
@@ -332,7 +529,7 @@ export class TransitEngine {
       const nextStop = stops[nextIdx] || null;
       const distToNext = nextStop ? haversineMeters(b.lat, b.lng, nextStop.lat, nextStop.lng) : 300;
 
-      // 클라이언트 측 영속 GPS 이동 이력 기반 속도·방향각 산출 (서버리스 콜드스타트 및 TAGO 15~30초 갱신 간격 대응)
+      // 클라이언트 측 영속 GPS 이동 이력 기반 속도·방향각·갱신주기(EMA) 산출
       const prevGpsLat = prev?.lastGpsLat ?? b.lat;
       const prevGpsLng = prev?.lastGpsLng ?? b.lng;
       const firstSeenAt = prev?.firstSeenAt ?? now;
@@ -340,17 +537,20 @@ export class TransitEngine {
       let lastGpsLng = prevGpsLng;
       let lastMovedAt = prev?.lastMovedAt ?? now;
       let lastStopOrder = prev?.lastStopOrder ?? (b.stopOrder || 0);
+      let gpsIntervalSec = prev?.gpsIntervalSec ?? (b.hasNativeSpeed ? 4 : 18);
 
       const movedMeters = prev ? haversineMeters(prevGpsLat, prevGpsLng, b.lat, b.lng) : 0;
       const stopChanged = Boolean(prev && b.stopOrder && b.stopOrder !== prev.lastStopOrder);
+      const isNewGpsMove = Boolean(prev && (movedMeters >= 6 || stopChanged));
 
       let spd = null;
       let heading = prev?.heading ?? (Number.isFinite(b.heading) ? b.heading : 0);
 
       if (b.hasNativeSpeed && b.speedKmh !== null && Number.isFinite(Number(b.speedKmh))) {
-        // 행안부 초정밀버스 GNSS 실제 속도 필드 제공 시 그대로 사용
         spd = Math.max(0, Math.round(Number(b.speedKmh)));
-        if (movedMeters >= 6) {
+        if (movedMeters >= 5) {
+          const dtSec = Math.max(1.5, (now - lastMovedAt) / 1000);
+          gpsIntervalSec = gpsIntervalSec * 0.65 + Math.min(25, Math.max(1.5, dtSec)) * 0.35;
           heading = Math.round(computeBearing(prevGpsLat, prevGpsLng, b.lat, b.lng));
           lastGpsLat = b.lat;
           lastGpsLng = b.lng;
@@ -358,14 +558,16 @@ export class TransitEngine {
         } else if (Number.isFinite(b.heading) && b.heading !== 0) {
           heading = b.heading;
         }
-      } else if (prev && (movedMeters >= 6 || stopChanged)) {
-        // TAGO GPS 좌표 또는 정류장 순번이 실제로 전진한 경우: 실경과시간 기준 속도·방위각 산출
+      } else if (isNewGpsMove) {
         const dtSec = Math.max(2, (now - lastMovedAt) / 1000);
+        if (movedMeters >= 6) {
+          gpsIntervalSec = gpsIntervalSec * 0.65 + Math.min(32, Math.max(4, dtSec)) * 0.35;
+        }
         const calcKmh = movedMeters >= 6 ? (movedMeters / dtSec) * 3.6 : (prev.speedKmh || 24);
-        const clamped = Math.min(82, Math.max(8, calcKmh));
+        const clamped = Math.min(80, Math.max(6, calcKmh));
         spd =
           prev.speedKmh !== null && Number.isFinite(prev.speedKmh) && prev.speedKmh > 0
-            ? Math.round(clamped * 0.65 + prev.speedKmh * 0.35)
+            ? Math.round(clamped * 0.6 + prev.speedKmh * 0.4)
             : Math.round(clamped);
         if (movedMeters >= 6) {
           heading = Math.round(computeBearing(prevGpsLat, prevGpsLng, b.lat, b.lng));
@@ -375,27 +577,103 @@ export class TransitEngine {
         lastMovedAt = now;
         lastStopOrder = b.stopOrder || lastStopOrder;
       } else if (b.speedKmh !== null && Number.isFinite(Number(b.speedKmh)) && Number(b.speedKmh) > 0) {
-        // 서버 캐시에서 계산된 유효 속도가 있으면 사용
         spd = Math.round(Number(b.speedKmh));
         if (Number.isFinite(b.heading) && b.heading !== 0) heading = b.heading;
       } else if (prev) {
-        // TAGO GPS 15~30초 미갱신 대기 구간: 45초 미만이면 이전 운행 속도 유지, 45초 이상 완전 정지 시에만 '정차 중'
         const stationarySec = (now - lastMovedAt) / 1000;
+        const holdWindow = Math.max(26, gpsIntervalSec * 1.45);
         if (stationarySec >= 45) {
           spd = 0;
+        } else if (stationarySec > holdWindow && prev.speedKmh !== null && prev.speedKmh > 0) {
+          // 장기 신호대기 구간: 26~45초 사이에 속도를 서서히 감속해 표시
+          const ratio = Math.max(0, 1 - (stationarySec - holdWindow) / Math.max(8, 45 - holdWindow));
+          spd = Math.round(prev.speedKmh * ratio);
         } else {
-          spd = prev.speedKmh; // 숫자(이전 속도) 또는 null(측정 중) 유지
+          spd = prev.speedKmh;
         }
       } else {
-        // 최초 수신 샘플: 아직 2번째 GPS가 오지 않아 속도 측정 전 (거짓 '정차' 표시 방지)
         spd = null;
         if (nextStop && haversineMeters(b.lat, b.lng, nextStop.lat, nextStop.lng) > 15) {
           heading = Math.round(computeBearing(b.lat, b.lng, nextStop.lat, nextStop.lng));
         }
       }
 
-      const status =
-        spd === null ? '실시간 운행' : spd < 3 ? '정차 중' : '실시간 운행';
+      // 렌더링 위치 유지: 새 GPS가 들어와도 1.4km 이내면 절대 점프하지 않고 도로를 따라 부드럽게 이동
+      const curLat = prev ? prev.lat : b.lat;
+      const curLng = prev ? prev.lng : b.lng;
+      const jumpFromRender = prev ? haversineMeters(curLat, curLng, b.lat, b.lng) : 0;
+      const shouldTeleport = !prev || jumpFromRender > 1400;
+      const renderLat = shouldTeleport ? b.lat : curLat;
+      const renderLng = shouldTeleport ? b.lng : curLng;
+
+      // 이미 데드레커닝으로 약간 앞서 있는 상태에서 동일 GPS가 반복되면 뒤로 후진시키지 않음
+      let anchorReached = prev ? prev.anchorReached : true;
+      let deadReckonDist = prev ? prev.deadReckonDist || 0 : 0;
+      if (shouldTeleport) {
+        anchorReached = true;
+        deadReckonDist = 0;
+      } else if (isNewGpsMove) {
+        // 새 GPS 좌표가 데드레커닝 위치보다 충분히 다르거나 전방에 있으면 새 목표로 부드럽게 주행
+        const dirToTarget = computeBearing(renderLat, renderLng, b.lat, b.lng);
+        const headingDelta = Math.abs(angleDiffDeg(heading, dirToTarget));
+        if (jumpFromRender > 80 || headingDelta < 105) {
+          anchorReached = false;
+          deadReckonDist = 0;
+        } else {
+          // 데드레커닝이 살짝 앞섰지만 실제 버스가 거의 그 지점에 도착한 경우 -> 자연스럽게 정합 대기
+          anchorReached = true;
+          deadReckonDist = Math.max(0, deadReckonDist - movedMeters);
+        }
+      }
+
+      // 도로 폴리라인 투영 (OSRM 도로 스냅 경로가 있으면 곡선 도로를 따라 매끄럽게 주행)
+      let trackIdx = prev?.trackIdx ?? null;
+      let roadDist = prev?.roadDist ?? null;
+      let targetRoadDist = prev?.targetRoadDist ?? null;
+      let roadDir = prev?.roadDir ?? 1;
+
+      const curProj = this._projectOntoBestTrack(routeId, renderLat, renderLng, {
+        preferredTrackIdx: trackIdx,
+        hintDist: roadDist,
+        headingDeg: heading,
+      });
+      const tgtProj = this._projectOntoBestTrack(routeId, b.lat, b.lng, {
+        preferredTrackIdx: curProj?.trackIdx ?? trackIdx,
+        hintDist: curProj?.dist ?? roadDist,
+        headingDeg: heading,
+      });
+
+      if (curProj && tgtProj && curProj.trackIdx === tgtProj.trackIdx) {
+        const sameTrackAsPrev = prev && prev.trackIdx === curProj.trackIdx;
+        trackIdx = curProj.trackIdx;
+        roadDist = curProj.dist;
+        targetRoadDist = tgtProj.dist;
+        const deltaRoad = targetRoadDist - roadDist;
+        if (!anchorReached && Math.abs(deltaRoad) >= 4) {
+          roadDir = deltaRoad >= 0 ? 1 : -1;
+        } else if (sameTrackAsPrev && (prev.roadDir === 1 || prev.roadDir === -1)) {
+          roadDir = prev.roadDir;
+        } else {
+          roadDir = curProj.dir || tgtProj.dir || roadDir;
+        }
+      } else if (curProj && anchorReached) {
+        const sameTrackAsPrev = prev && prev.trackIdx === curProj.trackIdx;
+        trackIdx = curProj.trackIdx;
+        roadDist = curProj.dist;
+        targetRoadDist = curProj.dist;
+        roadDir = sameTrackAsPrev && (prev.roadDir === 1 || prev.roadDir === -1) ? prev.roadDir : curProj.dir || roadDir;
+      } else if (tgtProj) {
+        trackIdx = tgtProj.trackIdx;
+        roadDist = tgtProj.dist;
+        targetRoadDist = tgtProj.dist;
+        roadDir = tgtProj.dir || roadDir;
+      } else {
+        trackIdx = null;
+        roadDist = null;
+        targetRoadDist = null;
+      }
+
+      const status = spd === null ? '실시간 운행' : spd < 3 ? '정차 중' : '실시간 운행';
       const endLabel = stops.length ? `${stops[stops.length - 1].name} 방면` : route.summary || '실시간 운행';
       const estSpeedMs = Math.max(5.5, (spd ?? 28) / 3.6);
 
@@ -405,15 +683,15 @@ export class TransitEngine {
         routeId: route.id,
         routeNo: b.routeNo || route.routeNo,
         routeName: route.name,
-        city: route.city || 'gyeongsan',
+        city: route.city || b.city || 'gyeongsan',
         color: route.color || '#0D9488',
         plateNo: b.plateNo || '실시간 차량',
         lowFloor: Boolean(b.lowFloor),
-        direction: 1,
+        direction: roadDir >= 0 ? 1 : -1,
         directionLabel: b.currentStopName ? `${b.currentStopName} 부근` : endLabel,
-        dist: 0,
-        lat: prev ? prev.lat : b.lat,
-        lng: prev ? prev.lng : b.lng,
+        dist: roadDist ?? 0,
+        lat: renderLat,
+        lng: renderLng,
         targetLat: b.lat,
         targetLng: b.lng,
         lastGpsLat,
@@ -421,6 +699,13 @@ export class TransitEngine {
         lastMovedAt,
         firstSeenAt,
         lastStopOrder,
+        gpsIntervalSec,
+        anchorReached,
+        deadReckonDist,
+        trackIdx,
+        roadDist,
+        targetRoadDist,
+        roadDir,
         heading,
         speedKmh: spd,
         status,
@@ -449,18 +734,145 @@ export class TransitEngine {
     }
   }
 
+  _tickLiveBus(v, dtSec, nowWall) {
+    if (!Number.isFinite(v.targetLat) || !Number.isFinite(v.targetLng)) return;
+
+    const tracks = this.routeTrackGeoms.get(v.routeId);
+    const track =
+      tracks && v.trackIdx !== null && v.trackIdx !== undefined ? tracks[v.trackIdx] : null;
+    const intervalSec = Math.max(2.5, v.gpsIntervalSec || 18);
+    const stationarySec = Math.max(0, (nowWall - (v.lastMovedAt || nowWall)) / 1000);
+
+    // Phase A: 새로 수신된 GPS 목표 지점까지 실제 버스 속도에 맞춘 매끄러운 주행 (배속 점프 방지)
+    if (!v.anchorReached) {
+      const straightGap = haversineMeters(v.lat, v.lng, v.targetLat, v.targetLng);
+      const canUseRoad =
+        Boolean(track) &&
+        Number.isFinite(v.roadDist) &&
+        Number.isFinite(v.targetRoadDist) &&
+        Math.abs(v.targetRoadDist - v.roadDist) <= 950;
+      const gapMeters = canUseRoad ? Math.abs(v.targetRoadDist - v.roadDist) : straightGap;
+
+      if (straightGap > 1400) {
+        v.lat = v.targetLat;
+        v.lng = v.targetLng;
+        v.roadDist = v.targetRoadDist;
+        v.anchorReached = true;
+        v.deadReckonDist = 0;
+        return;
+      }
+
+      if (gapMeters <= 0.08) {
+        v.lat = v.targetLat;
+        v.lng = v.targetLng;
+        if (canUseRoad) v.roadDist = v.targetRoadDist;
+        v.anchorReached = true;
+        v.deadReckonDist = 0;
+        return;
+      }
+
+      // 다음 GPS 갱신 주기(약 15~20초) 안에 실제 버스 속도와 거의 동일하게 수렴 (배속·뒤처짐 모두 방지)
+      const busMs =
+        v.speedKmh !== null && Number.isFinite(v.speedKmh) && v.speedKmh > 2 ? v.speedKmh / 3.6 : 8.5;
+      const paceMs = gapMeters / Math.max(2.0, intervalSec * 0.82);
+      const maxGlideMs = Math.min(22.5, Math.max(busMs * 1.35, 13.5)); // 절대 배속 금지 (최대 ~81km/h)
+      const minGlideMs = Math.min(maxGlideMs, Math.max(2.8, busMs * 0.85));
+      let glideMs = Math.max(minGlideMs, Math.min(maxGlideMs, Math.max(paceMs, busMs * 1.02)));
+
+      // 목표 근접 8m 구간에서는 부드럽게 감속해 떨림 방지
+      if (gapMeters < 8) {
+        glideMs = Math.max(2.2, glideMs * (gapMeters / 8));
+      }
+
+      const step = Math.min(gapMeters, glideMs * dtSec);
+
+      if (canUseRoad) {
+        const dir = v.targetRoadDist >= v.roadDist ? 1 : -1;
+        v.roadDir = dir;
+        v.roadDist += dir * step;
+        const sampled = sampleTrackAtDist(track, v.roadDist, dir);
+        if (sampled) {
+          // 마지막 12m 구간에서는 도로 중심선에서 실제 GPS의 횡방향 오차만 부드럽게 수렴 (속도 2배 튐 방지)
+          const remaining = Math.abs(v.targetRoadDist - v.roadDist);
+          if (remaining < 12) {
+            const tgtOnRoad = sampleTrackAtDist(track, v.targetRoadDist, dir);
+            const blend = 1 - remaining / 12;
+            const latOff = tgtOnRoad ? v.targetLat - tgtOnRoad.lat : 0;
+            const lngOff = tgtOnRoad ? v.targetLng - tgtOnRoad.lng : 0;
+            v.lat = sampled.lat + latOff * blend;
+            v.lng = sampled.lng + lngOff * blend;
+          } else {
+            v.lat = sampled.lat;
+            v.lng = sampled.lng;
+          }
+          v.heading = lerpAngleDeg(v.heading, sampled.heading, Math.min(1, dtSec * 4.5));
+        }
+      } else {
+        const bearing = computeBearing(v.lat, v.lng, v.targetLat, v.targetLng);
+        const moved = moveLatLngByMeters(v.lat, v.lng, bearing, step);
+        v.lat = moved.lat;
+        v.lng = moved.lng;
+        v.heading = lerpAngleDeg(v.heading, bearing, Math.min(1, dtSec * 4));
+      }
+
+      v.deadReckonDist = 0;
+      if (gapMeters - step <= 0.08) {
+        v.anchorReached = true;
+      }
+      return;
+    }
+
+    // Phase B: GPS 갱신 대기 구간(15~25초)에서 제자리 멈춤 대신 도로를 따라 완만하게 제한 전진(Dead-Reckoning)
+    const maxCoastSec = Math.min(26, intervalSec * 1.25);
+    if (
+      v.speedKmh !== null &&
+      Number.isFinite(v.speedKmh) &&
+      v.speedKmh >= 6 &&
+      stationarySec < maxCoastSec
+    ) {
+      const busMs = v.speedKmh / 3.6;
+      const canUseRoad = Boolean(track) && Number.isFinite(v.roadDist);
+      const maxLead = canUseRoad ? Math.min(85, busMs * 8.0) : Math.min(45, busMs * 4.5);
+      const curLead = v.deadReckonDist || 0;
+
+      if (curLead < maxLead) {
+        const easeOut = Math.max(0.08, 1 - curLead / maxLead);
+        const creepMs = Math.min(10.5, busMs * (canUseRoad ? 0.55 : 0.42) * easeOut);
+        const step = Math.min(maxLead - curLead, creepMs * dtSec);
+
+        if (canUseRoad) {
+          const dir = v.roadDir >= 0 ? 1 : -1;
+          const nextRoadDist = Math.max(0, Math.min(track.totalMeters - 0.5, v.roadDist + dir * step));
+          const actualStep = Math.abs(nextRoadDist - v.roadDist);
+          if (actualStep > 0.05) {
+            v.roadDist = nextRoadDist;
+            const sampled = sampleTrackAtDist(track, v.roadDist, dir);
+            if (sampled) {
+              v.lat = sampled.lat;
+              v.lng = sampled.lng;
+              v.heading = lerpAngleDeg(v.heading, sampled.heading, Math.min(1, dtSec * 3.5));
+              v.deadReckonDist = curLead + actualStep;
+            }
+          }
+        } else if (Number.isFinite(v.heading)) {
+          const moved = moveLatLngByMeters(v.lat, v.lng, v.heading, step);
+          v.lat = moved.lat;
+          v.lng = moved.lng;
+          v.deadReckonDist = curLead + step;
+        }
+      }
+    }
+  }
+
   tick(nowPerf = performance.now()) {
     const dtSec = Math.min(0.2, Math.max(0.008, (nowPerf - this.lastTickTs) / 1000));
     this.lastTickTs = nowPerf;
     const wallSec = nowPerf / 1000;
+    const nowWall = Date.now();
 
     for (const v of this.vehicles.values()) {
       if (v.isLiveApi) {
-        if (Number.isFinite(v.targetLat) && Number.isFinite(v.targetLng)) {
-          const lerp = Math.min(1, dtSec * 1.6);
-          v.lat += (v.targetLat - v.lat) * lerp;
-          v.lng += (v.targetLng - v.lng) * lerp;
-        }
+        this._tickLiveBus(v, dtSec, nowWall);
         continue;
       }
 
@@ -526,7 +938,7 @@ export class TransitEngine {
       v.nextStopIdx = after.nextStopIdx;
       v.nextStopName = after.nextStop.name;
       v.etaSec = Math.max(12, Math.round(after.distToNext / Math.max(5, (v.targetCruiseKmh * 0.7) / 3.6)));
-      v.updatedAt = Date.now();
+      v.updatedAt = nowWall;
     }
   }
 
@@ -550,14 +962,9 @@ export class TransitEngine {
   getArrivalsForTarget(target) {
     const out = [];
     const active = this.getActiveVehicles();
-    const inCoreZone = target.lng >= 128.69;
     const allBusRoutes = Array.from(this.routes.values()).filter((r) => r.mode === 'bus');
-    const candidates =
-      target.kind === 'subway'
-        ? inCoreZone
-          ? [...SUBWAY_LINES, ...allBusRoutes]
-          : SUBWAY_LINES
-        : allBusRoutes;
+    // 지하철역 선택 시에는 오직 도시철도/대경선 열차만 표시 (버스 제외)
+    const candidates = target.kind === 'subway' ? SUBWAY_LINES : allBusRoutes;
 
     for (const route of candidates) {
       const geom = this.geometries.get(route.id);
